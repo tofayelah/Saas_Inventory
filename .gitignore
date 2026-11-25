@@ -8,6 +8,7 @@
 
 # Environment & Sensitive Configs
 .env
+.env.staging
 .env.backup
 .env.production
 .env.local

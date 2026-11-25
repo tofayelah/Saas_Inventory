@@ -17,7 +17,7 @@ return new class extends Migration
             $duplicates = DB::table('projects')
                 ->select('team_id', 'project_code', DB::raw('COUNT(*) as count'))
                 ->groupBy('team_id', 'project_code')
-                ->having('count', '>', 1)
+                ->havingRaw('COUNT(*) > 1')
                 ->exists();
 
             if ($duplicates) {

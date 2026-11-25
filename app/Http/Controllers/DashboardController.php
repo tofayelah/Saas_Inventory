@@ -114,13 +114,13 @@ class DashboardController extends Controller
 
             $monthlySales = SalesOrder::where('team_id', $team->id)
                 ->whereBetween('order_date', [$trendStartDate, $trendEndDate])
-                ->selectRaw('SUBSTR(order_date, 1, 7) as month_key, SUM(total_amount) as total')
+                ->selectRaw('SUBSTR(CAST(order_date AS CHAR(10)), 1, 7) as month_key, SUM(total_amount) as total')
                 ->groupBy('month_key')
                 ->pluck('total', 'month_key');
 
             $monthlyPurchases = PurchaseOrder::where('team_id', $team->id)
                 ->whereBetween('order_date', [$trendStartDate, $trendEndDate])
-                ->selectRaw('SUBSTR(order_date, 1, 7) as month_key, SUM(total_amount) as total')
+                ->selectRaw('SUBSTR(CAST(order_date AS CHAR(10)), 1, 7) as month_key, SUM(total_amount) as total')
                 ->groupBy('month_key')
                 ->pluck('total', 'month_key');
 
@@ -155,7 +155,7 @@ class DashboardController extends Controller
                     'product_categories.id',
                     'product_categories.name',
                     DB::raw('CAST(SUM(stock_levels.quantity * products.cost_price) AS DECIMAL(15,2)) as valuation'),
-                    DB::raw('CAST(SUM(stock_levels.quantity) AS UNSIGNED) as total_units')
+                    DB::raw('SUM(stock_levels.quantity) as total_units')
                 )
                 ->groupBy('product_categories.id', 'product_categories.name')
                 ->orderByDesc('valuation')

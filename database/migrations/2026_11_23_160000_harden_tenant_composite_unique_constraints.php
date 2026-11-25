@@ -18,7 +18,7 @@ return new class extends Migration
             $duplicates = DB::table('quotations')
                 ->select('team_id', 'quotation_number', DB::raw('COUNT(*) as count'))
                 ->groupBy('team_id', 'quotation_number')
-                ->having('count', '>', 1)
+                ->havingRaw('COUNT(*) > 1')
                 ->exists();
 
             if ($duplicates) {
@@ -36,7 +36,7 @@ return new class extends Migration
             $duplicates = DB::table('delivery_challans')
                 ->select('team_id', 'challan_number', DB::raw('COUNT(*) as count'))
                 ->groupBy('team_id', 'challan_number')
-                ->having('count', '>', 1)
+                ->havingRaw('COUNT(*) > 1')
                 ->exists();
 
             if ($duplicates) {
@@ -54,7 +54,7 @@ return new class extends Migration
             $duplicates = DB::table('service_tickets')
                 ->select('team_id', 'ticket_number', DB::raw('COUNT(*) as count'))
                 ->groupBy('team_id', 'ticket_number')
-                ->having('count', '>', 1)
+                ->havingRaw('COUNT(*) > 1')
                 ->exists();
 
             if ($duplicates) {
@@ -77,7 +77,7 @@ return new class extends Migration
             $duplicates = DB::table('project_bills')
                 ->select('team_id', 'bill_number', DB::raw('COUNT(*) as count'))
                 ->groupBy('team_id', 'bill_number')
-                ->having('count', '>', 1)
+                ->havingRaw('COUNT(*) > 1')
                 ->exists();
 
             if ($duplicates) {

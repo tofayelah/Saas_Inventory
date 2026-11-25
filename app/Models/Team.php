@@ -72,20 +72,44 @@ class Team extends JetstreamTeam
     }
 
     /**
-     * Determine if tenant account is currently suspended.
+     * Determine if tenant account is currently suspended, cancelled, or archived.
      */
     public function isSuspended(): bool
     {
-        return $this->status === 'suspended';
+        return in_array($this->status, ['suspended', 'cancelled', 'archived'], true);
     }
 
     /**
      * Determine if tenant account is active.
      */
-     public function isActive(): bool
-     {
-         return $this->status === 'active' || $this->status === 'trial';
-     }
+    public function isActive(): bool
+    {
+        return in_array($this->status, ['active', 'trial'], true);
+    }
+
+    /**
+     * Determine if tenant account is cancelled.
+     */
+    public function isCancelled(): bool
+    {
+        return $this->status === 'cancelled';
+    }
+
+    /**
+     * Determine if tenant account is archived.
+     */
+    public function isArchived(): bool
+    {
+        return $this->status === 'archived';
+    }
+
+    /**
+     * Determine if tenant is allowed to execute business operations.
+     */
+    public function canOperate(): bool
+    {
+        return $this->isActive() && !$this->isSuspended();
+    }
 
     /**
      * Get absolute filesystem path to invoice background image (Private Storage - SEC-G3-REV-04).

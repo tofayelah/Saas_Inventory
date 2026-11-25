@@ -72,14 +72,14 @@ class TenantContextResolver
 
         $team = $user->currentTeam;
 
-        // 6. Verify that the user genuinely belongs to this team
-        if ($team && ($user->isSuperAdmin() || $user->belongsToTeam($team))) {
+        // 6. Verify that the user genuinely belongs to this team and is not suspended
+        if ($team && !$team->isSuspended() && ($user->isSuperAdmin() || $user->belongsToTeam($team))) {
             setPermissionsTeamId($team->id);
             return $team;
         }
 
-        // 7. If currentTeam is invalid or membership revoked, fallback to first valid team
-        $fallback = $user->allTeams()->first();
+        // 7. If currentTeam is invalid, suspended, or membership revoked, fallback to first valid active team
+        $fallback = $user->allTeams()->first(fn ($t) => !$t->isSuspended());
         if ($fallback) {
             $user->switchTeam($fallback);
             setPermissionsTeamId($fallback->id);
