@@ -1,12 +1,51 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue';
-import { Head, Link, router } from '@inertiajs/vue3';
+import { Head, router, usePage } from '@inertiajs/vue3';
+import PosHeader from '@/Components/POS/PosHeader.vue';
+import PosCatalogModal from '@/Components/POS/PosCatalogModal.vue';
+import PosCartPanel from '@/Components/POS/PosCartPanel.vue';
+import PosCheckoutPanel from '@/Components/POS/PosCheckoutPanel.vue';
+import PosActionBar from '@/Components/POS/PosActionBar.vue';
+import {
+    Barcode as BarcodeIcon,
+    Camera as CameraIcon,
+    RefreshCw as RefreshIcon,
+    Search as SearchIcon,
+    Warehouse as WarehouseIcon,
+} from 'lucide-vue-next';
 import Modal from '@/Components/Modal.vue';
 import ConfirmationModal from '@/Components/ConfirmationModal.vue';
 import CurrencyDisplay from '@/Components/CurrencyDisplay.vue';
 import BarcodeCameraModal from '@/Components/BarcodeCameraModal.vue';
 import { useBarcodeScanner } from '@/Composables/useBarcodeScanner';
 import { playScanSuccess, playScanError } from '@/Utils/sound';
+import { generateIdempotencyKey } from '@/Utils/idempotency';
+import {
+    buildCheckoutPaymentPayload,
+    buildSuccessModalOrderState,
+    computePaymentSummary,
+    resolveAccountForMode,
+    sanitizeNonNegativeAmount,
+} from '@/Utils/posPaymentPayload';
+import {
+    computeCartSummaryPreview,
+    getScopedPosStorageKeys,
+    hydrateCartItems,
+    hydrateParkedCarts,
+    readScopedStorage,
+    reconcileLiveCart,
+    removeScopedStorage,
+    resolveValidCustomerId,
+    serializeCartForStorage,
+    serializeParkedCartsForStorage,
+    writeScopedStorage,
+} from '@/Utils/posCartStorage';
+import {
+    CHECKOUT_ERROR_TOAST_CATEGORY,
+    clearToastByCategory,
+    dismissToastState,
+    showToastState,
+} from '@/Utils/posToastState';
 import axios from 'axios';
 
 const props = defineProps({
@@ -53,29 +92,48 @@ const props = defineProps({
 });
 
 // State
+const page = usePage();
 const activeWarehouseId = ref(props.selectedWarehouseId || props.warehouses[0]?.id || null);
 const selectedCategory = ref('all');
 const selectedBrand = ref('all');
 const searchQuery = ref('');
 const searchInput = ref(null);
+const cartPanelRef = ref(null);
+const checkoutPanelRef = ref(null);
+const isCashierInfoOpen = ref(false);
+const isCatalogModalOpen = ref(false);
+const isCatalogLoading = ref(false);
+const catalogError = ref('');
+const focusedGridIndex = ref(-1);
 const mobileActiveTab = ref('catalog'); // 'catalog' | 'cart'
+
+const storageKeys = computed(() =>
+    getScopedPosStorageKeys(
+        page.props.auth?.team?.id ?? page.props.auth?.user?.current_team_id,
+        page.props.auth?.user?.id
+    )
+);
+
+const activeWarehouseName = computed(() =>
+    props.warehouses.find((w) => Number(w.id) === Number(activeWarehouseId.value))?.name || 'Default Warehouse'
+);
 
 // Toast / Alert Notification System
 const toast = ref({
     show: false,
     message: '',
     type: 'error',
+    category: 'general',
     timer: null,
+    sequence: 0,
 });
 
-function showToast(message, type = 'error') {
-    if (toast.value.timer) clearTimeout(toast.value.timer);
-    toast.value.message = message;
-    toast.value.type = type;
-    toast.value.show = true;
-    toast.value.timer = setTimeout(() => {
-        toast.value.show = false;
-    }, 4000);
+function showToast(message, type = 'error', category = 'general') {
+    showToastState(toast.value, message, type, { category });
+}
+
+function dismissToast() {
+    dismissToastState(toast.value);
 }
 
 // Clock
@@ -111,10 +169,73 @@ function selectCustomer(cust) {
     customerSearch.value = '';
 }
 
-// Financial Accounts
+// Financial Accounts & Phase 4 Tender State
+const paymentMode = ref('cash'); // 'cash' | 'card' | 'mfs' | 'multi'
 const selectedAccountId = ref(
-    props.financialAccounts.find(a => a.is_default)?.id || props.financialAccounts[0]?.id || null
+    resolveAccountForMode(props.financialAccounts, 'cash', null, true).account?.id ?? null
 );
+const applyVat = ref(true);
+const autoPrint = ref(false);
+const cardDetails = ref({ cardType: 'Visa', bankName: '', approvalCode: '' });
+const mfsDetails = ref({ provider: 'bKash', senderNumber: '', trxId: '' });
+const cashReference = ref('');
+const splitLines = ref([]);
+let splitLineSeq = 0;
+
+function createDefaultSplitLine(method = 'cash', amount = 0) {
+    const resolved = resolveAccountForMode(props.financialAccounts, method, null, true).account;
+    return {
+        id: ++splitLineSeq,
+        payment_method: method,
+        financial_account_id: resolved?.id ?? null,
+        amount: sanitizeNonNegativeAmount(amount),
+        reference: '',
+    };
+}
+
+function selectPaymentMode(mode) {
+    paymentMode.value = mode;
+    checkoutError.value = '';
+
+    if (mode === 'multi') {
+        if (splitLines.value.length === 0) {
+            splitLines.value = [createDefaultSplitLine('cash', calculatedTotal.value)];
+        }
+        return;
+    }
+
+    const { account } = resolveAccountForMode(props.financialAccounts, mode, selectedAccountId.value, true);
+    if (account) {
+        selectedAccountId.value = account.id;
+    }
+}
+
+function addSplitLine() {
+    const remaining = Math.max(0, Number((calculatedTotal.value - paymentSummary.value.splitAllocated).toFixed(2)));
+    const nextMethod = splitLines.value.some((l) => l.payment_method === 'cash') ? 'bkash' : 'cash';
+    splitLines.value.push(createDefaultSplitLine(nextMethod, remaining));
+}
+
+function removeSplitLine(index) {
+    if (splitLines.value.length <= 1) return;
+    splitLines.value.splice(index, 1);
+}
+
+function updateSplitLine(index, patch) {
+    const target = splitLines.value[index];
+    if (!target) return;
+    Object.assign(target, patch);
+}
+
+function fillSplitRemaining(index) {
+    const target = splitLines.value[index];
+    if (!target) return;
+    const otherSum = splitLines.value.reduce(
+        (sum, line, i) => (i === index ? sum : sum + sanitizeNonNegativeAmount(line.amount)),
+        0
+    );
+    target.amount = Math.max(0, Number((calculatedTotal.value - otherSum).toFixed(2)));
+}
 
 // Cart
 const cart = ref([]);
@@ -126,43 +247,84 @@ const roundToInteger = ref(true);
 const tenderedAmount = ref(0);
 const notes = ref('');
 
-// Load saved cart from localStorage if exists
+const totalQuantity = computed(() =>
+    Number(cart.value.reduce((acc, it) => acc + (Number(it.quantity) || 0), 0).toFixed(2))
+);
+
+// Scoped browser persistence (strictly team + user scoped; never reads unscoped legacy keys)
 function loadSavedCart() {
-    try {
-        const saved = localStorage.getItem('pos_active_cart');
-        if (saved) {
-            const parsed = JSON.parse(saved);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-                cart.value = parsed;
-            }
-        }
-    } catch (e) {}
+    const keys = storageKeys.value;
+    if (!keys) {
+        cart.value = [];
+        return;
+    }
+
+    const stored = readScopedStorage(window.localStorage, keys.cartKey, keys.teamId, keys.userId);
+    if (!stored) {
+        cart.value = [];
+        return;
+    }
+
+    const { items, droppedCount, adjustedCount } = hydrateCartItems(stored, props.products);
+    cart.value = items;
+
+    if (droppedCount > 0 || adjustedCount > 0) {
+        persistCart();
+        showToast('Saved cart items were refreshed against live catalog pricing and stock.', 'warning');
+    }
 }
 
 function persistCart() {
-    try {
-        localStorage.setItem('pos_active_cart', JSON.stringify(cart.value));
-    } catch (e) {}
+    const keys = storageKeys.value;
+    if (!keys) {
+        return;
+    }
+
+    if (cart.value.length === 0) {
+        removeScopedStorage(window.localStorage, keys.cartKey);
+        return;
+    }
+
+    writeScopedStorage(
+        window.localStorage,
+        keys.cartKey,
+        keys.teamId,
+        keys.userId,
+        serializeCartForStorage(cart.value)
+    );
 }
 
 watch(cart, persistCart, { deep: true });
 
 watch(() => props.products, (newProducts) => {
     if (!newProducts || !Array.isArray(newProducts)) return;
-    cart.value.forEach(item => {
-        const prod = newProducts.find(p => p.id === item.product_id);
-        if (prod) {
-            if (item.product_variant_id) {
-                const variant = prod.variants?.find(v => v.id === item.product_variant_id);
-                if (variant) {
-                    item.stock = variant.stock;
-                }
-            } else {
-                item.stock = prod.stock;
-            }
-        }
-    });
+    const { items, droppedCount, adjustedCount } = reconcileLiveCart(cart.value, newProducts);
+    if (cart.value.length > 0 && (droppedCount > 0 || adjustedCount > 0 || items.length !== cart.value.length)) {
+        cart.value = items;
+    } else if (items.length > 0) {
+        cart.value = items;
+    }
+
+    if (parkedCarts.value.length > 0) {
+        const reconciledParked = hydrateParkedCarts(
+            parkedCarts.value,
+            newProducts,
+            customersList.value,
+            props.defaultCustomerId
+        );
+        parkedCarts.value = reconciledParked.carts;
+        persistParkedCarts();
+    }
 }, { deep: true });
+
+watch(() => storageKeys.value?.cartKey, (newKey, oldKey) => {
+    if (newKey && oldKey && newKey !== oldKey) {
+        cart.value = [];
+        parkedCarts.value = [];
+        loadSavedCart();
+        loadParkedCarts();
+    }
+});
 
 // Filtered Products
 const filteredProducts = computed(() => {
@@ -181,12 +343,52 @@ const filteredProducts = computed(() => {
         list = list.filter(p =>
             p.name.toLowerCase().includes(q) ||
             (p.sku && p.sku.toLowerCase().includes(q)) ||
-            (p.barcode && p.barcode.toLowerCase().includes(q))
+            (p.barcode && p.barcode.toLowerCase().includes(q)) ||
+            (p.category_name && p.category_name.toLowerCase().includes(q)) ||
+            (p.brand_name && p.brand_name.toLowerCase().includes(q)) ||
+            (Array.isArray(p.variants) && p.variants.some(v =>
+                (v.sku && v.sku.toLowerCase().includes(q)) ||
+                (v.barcode && v.barcode.toLowerCase().includes(q)) ||
+                (v.name && v.name.toLowerCase().includes(q))
+            ))
         );
     }
 
     return list;
 });
+
+watch(filteredProducts, (list) => {
+    if (list.length === 0) {
+        focusedGridIndex.value = -1;
+    } else if (focusedGridIndex.value >= list.length) {
+        focusedGridIndex.value = 0;
+    }
+});
+
+function refreshCatalog() {
+    isCatalogLoading.value = true;
+    catalogError.value = '';
+    router.reload({
+        only: ['products', 'categories', 'brands'],
+        preserveState: true,
+        preserveScroll: true,
+        onError: () => {
+            catalogError.value = 'Unable to refresh catalog right now. Please try again.';
+            showToast(catalogError.value, 'error');
+        },
+        onFinish: () => {
+            isCatalogLoading.value = false;
+        },
+    });
+}
+
+function resetCatalogFilters() {
+    searchQuery.value = '';
+    selectedCategory.value = 'all';
+    selectedBrand.value = 'all';
+    focusedGridIndex.value = -1;
+    nextTick(() => searchInput.value?.focus());
+}
 
 // Image fallback handler
 const failedImages = ref(new Set());
@@ -275,11 +477,19 @@ function addToCart(p, variant = null) {
 
 // Barcode Scanning System (Hardware Laser Guns + Camera)
 const isCameraModalOpen = ref(false);
+let lastScanGuard = { code: '', timestamp: 0 };
 
 function handleBarcodeScanned(rawCode) {
     if (!rawCode) return;
     const code = rawCode.trim();
     if (!code) return;
+
+    const now = Date.now();
+    const normalized = code.toLowerCase();
+    if (lastScanGuard.code === normalized && now - lastScanGuard.timestamp < 180) {
+        return;
+    }
+    lastScanGuard = { code: normalized, timestamp: now };
 
     // 1. Check for exact match against product variants first
     for (const p of props.products) {
@@ -340,6 +550,7 @@ function handleBarcodeScanned(rawCode) {
 
 // Hook up hardware barcode scanner globally on window (USB, Bluetooth, 2.4GHz HID guns)
 useBarcodeScanner({
+    enabled: computed(() => !isAnyBlockingModalOpen.value),
     onScan: (code) => {
         handleBarcodeScanned(code);
     },
@@ -356,6 +567,12 @@ function updateQuantity(item, delta) {
     }
 
     item.quantity = Math.max(1, newQty);
+}
+
+function setItemQuantity(item, rawValue) {
+    const parsed = Number(rawValue);
+    item.quantity = Number.isFinite(parsed) ? parsed : 1;
+    validateItemQuantity(item);
 }
 
 function validateItemQuantity(item) {
@@ -391,7 +608,12 @@ function executeClearCart() {
     shippingCost.value = 0;
     tenderedAmount.value = 0;
     notes.value = '';
-    localStorage.removeItem('pos_active_cart');
+    cardDetails.value = { cardType: 'Visa', bankName: '', approvalCode: '' };
+    mfsDetails.value = { provider: 'bKash', senderNumber: '', trxId: '' };
+    cashReference.value = '';
+    splitLines.value = [];
+    checkoutError.value = '';
+    removeScopedStorage(window.localStorage, storageKeys.value?.cartKey);
     showClearCartModal.value = false;
 }
 
@@ -402,7 +624,7 @@ const subtotal = computed(() => {
 
 const discountAmount = computed(() => {
     const sub = subtotal.value;
-    const val = parseFloat(discountValue.value) || 0;
+    const val = sanitizeNonNegativeAmount(discountValue.value);
     if (discountType.value === 'percent') {
         return Math.min(sub, (sub * val) / 100);
     }
@@ -410,8 +632,11 @@ const discountAmount = computed(() => {
 });
 
 const taxAmount = computed(() => {
+    if (!applyVat.value) {
+        return 0;
+    }
     const afterDiscount = Math.max(0, subtotal.value - discountAmount.value);
-    const pct = parseFloat(taxPercent.value) || 0;
+    const pct = sanitizeNonNegativeAmount(taxPercent.value);
     return (afterDiscount * pct) / 100;
 });
 
@@ -425,61 +650,154 @@ const roundingDiff = computed(() => {
     return calculatedTotal.value - raw;
 });
 
-const changeToReturn = computed(() => {
-    const tendered = parseFloat(tenderedAmount.value) || 0;
-    return Math.max(0, tendered - calculatedTotal.value);
-});
+const paymentSummary = computed(() =>
+    computePaymentSummary({
+        subtotal: subtotal.value,
+        discountAmount: discountAmount.value,
+        taxAmount: taxAmount.value,
+        roundingDiff: roundingDiff.value,
+        grandTotal: calculatedTotal.value,
+        paymentMode: paymentMode.value,
+        tenderedAmount: tenderedAmount.value,
+        splitLines: splitLines.value,
+    })
+);
 
-// Quick Cash Buttons
-function setTendered(amount) {
-    if (amount === 'exact') {
-        tenderedAmount.value = calculatedTotal.value;
-    } else {
-        tenderedAmount.value = amount;
-    }
-}
-
-// Park / Hold Cart
+// Park / Hold Cart (strictly team + user scoped; hydrated against live POS props)
 const parkedCarts = ref([]);
 const isParkedModalOpen = ref(false);
 
+function persistParkedCarts() {
+    const keys = storageKeys.value;
+    if (!keys) return;
+
+    if (parkedCarts.value.length === 0) {
+        removeScopedStorage(window.localStorage, keys.parkedKey);
+        return;
+    }
+
+    writeScopedStorage(
+        window.localStorage,
+        keys.parkedKey,
+        keys.teamId,
+        keys.userId,
+        serializeParkedCartsForStorage(parkedCarts.value)
+    );
+}
+
 function loadParkedCarts() {
-    try {
-        const stored = localStorage.getItem('pos_parked_carts');
-        if (stored) {
-            parkedCarts.value = JSON.parse(stored);
-        }
-    } catch (e) {}
+    const keys = storageKeys.value;
+    if (!keys) {
+        parkedCarts.value = [];
+        return;
+    }
+
+    const stored = readScopedStorage(window.localStorage, keys.parkedKey, keys.teamId, keys.userId);
+    if (!stored) {
+        parkedCarts.value = [];
+        return;
+    }
+
+    const { carts, skippedParkedCount, adjustedItemCount } = hydrateParkedCarts(
+        stored,
+        props.products,
+        customersList.value,
+        props.defaultCustomerId
+    );
+    parkedCarts.value = carts;
+
+    if (skippedParkedCount > 0 || adjustedItemCount > 0) {
+        persistParkedCarts();
+    }
+}
+
+function buildParkedSnapshot() {
+    const summary = computeCartSummaryPreview(
+        cart.value,
+        discountType.value,
+        discountValue.value,
+        taxPercent.value
+    );
+    const validCustomerId = resolveValidCustomerId(
+        activeCustomerId.value,
+        customersList.value,
+        props.defaultCustomerId
+    );
+    const customerObj = customersList.value.find((c) => c.id === validCustomerId) || null;
+
+    return {
+        id: Date.now(),
+        date: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        items: serializeCartForStorage(cart.value).length > 0
+            ? hydrateCartItems(serializeCartForStorage(cart.value), props.products).items
+            : [...cart.value],
+        item_count: summary.itemCount,
+        total_quantity: summary.totalQuantity,
+        subtotal: summary.subtotal,
+        total: summary.total,
+        customer_id: validCustomerId,
+        customer_name: customerObj?.name || 'Walk-in Customer',
+        discount_type: discountType.value,
+        discount_value: Math.max(0, Number(discountValue.value) || 0),
+        tax_percent: Math.max(0, Number(taxPercent.value) || 0),
+        notes: notes.value || '',
+    };
 }
 
 function parkCurrentCart() {
     if (cart.value.length === 0) return;
-    const parkObj = {
-        id: Date.now(),
-        date: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        items: [...cart.value],
-        subtotal: subtotal.value,
-        total: calculatedTotal.value,
-        customer_id: activeCustomerId.value,
-        customer_name: selectedCustomer.value?.name || 'Walk-in Customer',
-    };
-    parkedCarts.value.unshift(parkObj);
-    localStorage.setItem('pos_parked_carts', JSON.stringify(parkedCarts.value));
+
+    parkedCarts.value.unshift(buildParkedSnapshot());
+    persistParkedCarts();
+
     cart.value = [];
-    localStorage.removeItem('pos_active_cart');
+    discountValue.value = 0;
+    taxPercent.value = 0;
+    tenderedAmount.value = 0;
+    notes.value = '';
+    cashReference.value = '';
+    splitLines.value = [];
+    checkoutError.value = '';
+    removeScopedStorage(window.localStorage, storageKeys.value?.cartKey);
 }
 
 function restoreParkedCart(park) {
-    cart.value = park.items;
-    activeCustomerId.value = park.customer_id;
-    parkedCarts.value = parkedCarts.value.filter(p => p.id !== park.id);
-    localStorage.setItem('pos_parked_carts', JSON.stringify(parkedCarts.value));
+    const { items, droppedCount, adjustedCount } = hydrateCartItems(park?.items, props.products);
+    if (items.length === 0) {
+        parkedCarts.value = parkedCarts.value.filter((p) => p.id !== park.id);
+        persistParkedCarts();
+        showToast('Held ticket items are no longer available or out of stock.', 'error');
+        return;
+    }
+
+    if (cart.value.length > 0) {
+        parkedCarts.value.unshift(buildParkedSnapshot());
+        showToast('Previous active cart moved to Held tickets before resuming.', 'warning');
+    }
+
+    cart.value = items;
+    activeCustomerId.value = resolveValidCustomerId(
+        park.customer_id,
+        customersList.value,
+        props.defaultCustomerId
+    );
+    discountType.value = park.discount_type === 'percent' ? 'percent' : 'fixed';
+    discountValue.value = Math.max(0, Number(park.discount_value) || 0);
+    taxPercent.value = Math.max(0, Number(park.tax_percent) || 0);
+    notes.value = typeof park.notes === 'string' ? park.notes : '';
+
+    parkedCarts.value = parkedCarts.value.filter((p) => p.id !== park.id);
+    persistParkedCarts();
     isParkedModalOpen.value = false;
+
+    if (droppedCount > 0 || adjustedCount > 0) {
+        showToast('Held cart resumed with live catalog prices & stock limits.', 'warning');
+    }
 }
 
 function deleteParkedCart(id) {
-    parkedCarts.value = parkedCarts.value.filter(p => p.id !== id);
-    localStorage.setItem('pos_parked_carts', JSON.stringify(parkedCarts.value));
+    parkedCarts.value = parkedCarts.value.filter((p) => p.id !== id);
+    persistParkedCarts();
 }
 
 // Recent Invoices Modal
@@ -488,7 +806,6 @@ const isRecentModalOpen = ref(false);
 // Quick Add Customer by Mobile
 const isAddingCustomer = ref(false);
 const customerPhoneInput = ref('');
-const customerPhoneInputRef = ref(null);
 const isSavingCustomer = ref(false);
 
 function enableAddingCustomer() {
@@ -496,7 +813,7 @@ function enableAddingCustomer() {
     isCustomerDropdownOpen.value = false;
     customerPhoneInput.value = '';
     nextTick(() => {
-        customerPhoneInputRef.value?.focus();
+        cartPanelRef.value?.focusCustomerPhone();
     });
 }
 
@@ -506,6 +823,7 @@ function cancelAddingCustomer() {
 }
 
 function saveQuickCustomerPhone() {
+    if (isSavingCustomer.value) return;
     const phone = customerPhoneInput.value.trim();
     if (!phone) return;
 
@@ -536,8 +854,15 @@ const isProcessingSale = ref(false);
 const checkoutError = ref('');
 const isSuccessModalOpen = ref(false);
 const lastCompletedOrder = ref(null);
+const handledSuccessOrderIds = new Set();
+
+const checkoutIdempotencyKey = ref(generateIdempotencyKey('pos'));
 
 function completeSale() {
+    if (isProcessingSale.value) {
+        return;
+    }
+
     if (cart.value.length === 0) {
         showToast('Cart is empty. Please add items before checking out.', 'error');
         return;
@@ -556,14 +881,34 @@ function completeSale() {
         }
     }
 
+    const paymentResult = buildCheckoutPaymentPayload({
+        grandTotal: calculatedTotal.value,
+        paymentMode: paymentMode.value,
+        tenderedAmount: tenderedAmount.value,
+        selectedAccountId: selectedAccountId.value,
+        financialAccounts: props.financialAccounts,
+        cardDetails: cardDetails.value,
+        mfsDetails: mfsDetails.value,
+        cashReference: cashReference.value,
+        splitLines: splitLines.value,
+    });
+
+    if (!paymentResult.ok) {
+        checkoutError.value = paymentResult.message;
+        showToast(paymentResult.message, 'error', CHECKOUT_ERROR_TOAST_CATEGORY);
+        return;
+    }
+
     isProcessingSale.value = true;
     checkoutError.value = '';
 
-    const rawTendered = parseFloat(tenderedAmount.value);
-    const effectiveTendered = (!isNaN(rawTendered) && rawTendered > 0) ? rawTendered : calculatedTotal.value;
-    const effectivePaid = Math.min(calculatedTotal.value, effectiveTendered);
+    if (!checkoutIdempotencyKey.value) {
+        checkoutIdempotencyKey.value = generateIdempotencyKey('pos');
+    }
 
+    const requestPaymentMode = paymentMode.value;
     const payload = {
+        _idempotency_key: checkoutIdempotencyKey.value,
         warehouse_id: activeWarehouseId.value,
         customer_id: isAddingCustomer.value && customerPhoneInput.value.trim() ? null : activeCustomerId.value,
         customer_phone: isAddingCustomer.value && customerPhoneInput.value.trim() ? customerPhoneInput.value.trim() : null,
@@ -579,45 +924,82 @@ function completeSale() {
         tax_amount: taxAmount.value,
         shipping_cost: parseFloat(shippingCost.value) || 0,
         total_amount: calculatedTotal.value,
-        paid_amount: effectivePaid,
-        tendered_amount: effectiveTendered,
-        financial_account_id: selectedAccountId.value,
+        ...paymentResult.fields,
         notes: notes.value,
     };
 
-    axios.post(route('pos.store'), payload)
+    axios.post(route('pos.store'), payload, {
+        headers: {
+            'Idempotency-Key': checkoutIdempotencyKey.value,
+        },
+    })
         .then(res => {
-            if (res.data.success) {
-                lastCompletedOrder.value = {
-                    order_id: res.data.order_id,
-                    order_number: res.data.order_number,
-                    total_amount: res.data.total_amount,
-                    paid_amount: res.data.paid_amount,
-                    tendered: res.data.tendered_amount !== undefined ? res.data.tendered_amount : effectiveTendered,
-                    change: res.data.change_amount !== undefined ? res.data.change_amount : Math.max(0, effectiveTendered - calculatedTotal.value),
-                    due: res.data.due_amount !== undefined ? res.data.due_amount : Math.max(0, calculatedTotal.value - effectivePaid),
-                    pos_slip_url: res.data.pos_slip_url,
-                    invoice_url: res.data.invoice_url,
-                    pos_invoice_page_url: res.data.pos_invoice_page_url || route('pos.invoice', res.data.order_id),
-                };
+            if (res.data && res.data.success) {
+                checkoutError.value = '';
+                clearToastByCategory(toast.value, CHECKOUT_ERROR_TOAST_CATEGORY);
 
-                // Clear current cart
+                const resolvedOrderId = res.data.order_id ? Number(res.data.order_id) : null;
+                const alreadyHandledOrder = Boolean(resolvedOrderId && handledSuccessOrderIds.has(resolvedOrderId));
+                const isDuplicateReplayUi = Boolean(
+                    alreadyHandledOrder || (
+                        isSuccessModalOpen.value &&
+                        lastCompletedOrder.value?.order_id &&
+                        resolvedOrderId &&
+                        Number(lastCompletedOrder.value.order_id) === resolvedOrderId
+                    )
+                );
+
+                checkoutIdempotencyKey.value = generateIdempotencyKey('pos');
+
+                if (alreadyHandledOrder && !isSuccessModalOpen.value) {
+                    return;
+                }
+
+                if (resolvedOrderId) {
+                    handledSuccessOrderIds.add(resolvedOrderId);
+                    if (handledSuccessOrderIds.size > 100) {
+                        const firstKey = handledSuccessOrderIds.values().next().value;
+                        handledSuccessOrderIds.delete(firstKey);
+                    }
+                }
+
+                lastCompletedOrder.value = buildSuccessModalOrderState({
+                    serverData: res.data,
+                    submittedPayload: payload,
+                    paymentMode: requestPaymentMode,
+                    financialAccounts: props.financialAccounts,
+                    fallbackInvoicePageUrl: res.data.order_id ? route('pos.invoice', res.data.order_id) : '',
+                });
+
+                // Clear current cart ONLY after confirmed successful server checkout
                 cart.value = [];
                 discountValue.value = 0;
                 taxPercent.value = 0;
                 shippingCost.value = 0;
                 tenderedAmount.value = 0;
                 notes.value = '';
+                cardDetails.value = { cardType: 'Visa', bankName: '', approvalCode: '' };
+                mfsDetails.value = { provider: 'bKash', senderNumber: '', trxId: '' };
+                cashReference.value = '';
+                splitLines.value = [];
                 isAddingCustomer.value = false;
                 customerPhoneInput.value = '';
-                localStorage.removeItem('pos_active_cart');
+                removeScopedStorage(window.localStorage, storageKeys.value?.cartKey);
 
                 isSuccessModalOpen.value = true;
+
+                if (!isDuplicateReplayUi && autoPrint.value && lastCompletedOrder.value?.pos_slip_url) {
+                    printThermalReceipt(lastCompletedOrder.value.pos_slip_url);
+                }
+            } else {
+                checkoutError.value = res.data?.message || 'Unexpected payment response from server.';
+                showToast(checkoutError.value, 'error', CHECKOUT_ERROR_TOAST_CATEGORY);
             }
         })
         .catch(err => {
-            checkoutError.value = err.response?.data?.message || 'An error occurred during checkout.';
-            showToast(checkoutError.value, 'error');
+            // Preserve active cart and checkoutIdempotencyKey on failed payment so cashier can safely retry
+            checkoutError.value = err.response?.data?.message || 'An error occurred during checkout. Cart & idempotency key preserved for retry.';
+            showToast(checkoutError.value, 'error', CHECKOUT_ERROR_TOAST_CATEGORY);
         })
         .finally(() => {
             isProcessingSale.value = false;
@@ -652,36 +1034,234 @@ function printStandardInvoice(url) {
     }
 }
 
-// Keyboard Shortcuts
-function handleGlobalKeydown(e) {
-    if (e.key === 'F2') {
-        e.preventDefault();
-        mobileActiveTab.value = 'catalog';
-        searchInput.value?.focus();
-    } else if (e.key === 'F3') {
-        e.preventDefault();
-        isCameraModalOpen.value = !isCameraModalOpen.value;
-    } else if (e.key === 'F8') {
-        e.preventDefault();
-        if (!isSuccessModalOpen.value && cart.value.length > 0) {
-            completeSale();
+// Keyboard Shortcuts & Focus Guards (Option 1: Sonari Mapping)
+const isAnyBlockingModalOpen = computed(() =>
+    isVariantModalOpen.value ||
+    isCatalogModalOpen.value ||
+    isParkedModalOpen.value ||
+    isRecentModalOpen.value ||
+    showClearCartModal.value ||
+    isCameraModalOpen.value ||
+    isSuccessModalOpen.value
+);
+
+function activatePaymentModeShortcut(mode) {
+    selectPaymentMode(mode);
+    mobileActiveTab.value = 'cart';
+    const resolved = resolveAccountForMode(props.financialAccounts, mode, selectedAccountId.value, true);
+    nextTick(() => {
+        checkoutPanelRef.value?.focusTenderedInput();
+    });
+    if (resolved.account && resolved.matchedExactType) {
+        showToast(`${mode.toUpperCase()} payment selected (${resolved.account.name}).`, 'success');
+    } else if (props.financialAccounts.length > 0) {
+        showToast(`${mode.toUpperCase()} tab selected (using authorized workspace account).`, 'warning');
+    } else {
+        showToast(`${mode.toUpperCase()} tab selected.`, 'info');
+    }
+}
+
+function handleEscape() {
+    isCashierInfoOpen.value = false;
+    isVariantModalOpen.value = false;
+    isCatalogModalOpen.value = false;
+    isAddingCustomer.value = false;
+    isParkedModalOpen.value = false;
+    isRecentModalOpen.value = false;
+    isCustomerDropdownOpen.value = false;
+    isCameraModalOpen.value = false;
+    showClearCartModal.value = false;
+}
+
+function dispatchShortcut(action) {
+    if (action === 'Escape') {
+        handleEscape();
+        return;
+    }
+
+    if (action === 'NEW') {
+        if (isSuccessModalOpen.value) {
+            startNewSale();
+            return;
         }
-    } else if (e.key === 'F4') {
-        e.preventDefault();
-        parkCurrentCart();
-    } else if (e.key === 'Escape') {
-        isVariantModalOpen.value = false;
-        isAddingCustomer.value = false;
-        isParkedModalOpen.value = false;
-        isRecentModalOpen.value = false;
-        isCustomerDropdownOpen.value = false;
-        isCameraModalOpen.value = false;
-    } else if (e.key === 'Enter' && isSuccessModalOpen.value) {
+        if (isAnyBlockingModalOpen.value) return;
+        clearCart();
+        return;
+    }
+
+    // Block operational cart/payment shortcuts while a blocking modal is open
+    if (isAnyBlockingModalOpen.value) {
+        return;
+    }
+
+    switch (action) {
+        case 'F2':
+            isCashierInfoOpen.value = false;
+            isCustomerDropdownOpen.value = false;
+            mobileActiveTab.value = 'catalog';
+            nextTick(() => searchInput.value?.focus());
+            break;
+        case 'F3':
+            isCashierInfoOpen.value = false;
+            isCustomerDropdownOpen.value = false;
+            mobileActiveTab.value = 'catalog';
+            isCatalogModalOpen.value = true;
+            break;
+        case 'CAMERA':
+            isCameraModalOpen.value = !isCameraModalOpen.value;
+            break;
+        case 'F4':
+            isCashierInfoOpen.value = false;
+            isCustomerDropdownOpen.value = false;
+            mobileActiveTab.value = 'cart';
+            nextTick(() => {
+                cartPanelRef.value?.focusDiscountInput();
+            });
+            break;
+        case 'F5':
+        case 'F8':
+            isCashierInfoOpen.value = false;
+            isAddingCustomer.value = false;
+            mobileActiveTab.value = 'cart';
+            isCustomerDropdownOpen.value = true;
+            nextTick(() => cartPanelRef.value?.focusCustomerSearch());
+            break;
+        case 'F6':
+            isCashierInfoOpen.value = false;
+            if (cart.value.length > 0) {
+                parkCurrentCart();
+                showToast('Cart placed on hold.', 'success');
+            } else {
+                isParkedModalOpen.value = true;
+            }
+            break;
+        case 'F7':
+            isCashierInfoOpen.value = false;
+            mobileActiveTab.value = 'cart';
+            enableAddingCustomer();
+            break;
+        case 'F9':
+            isCustomerDropdownOpen.value = false;
+            isCashierInfoOpen.value = !isCashierInfoOpen.value;
+            break;
+        case 'F10':
+            isCashierInfoOpen.value = false;
+            mobileActiveTab.value = 'cart';
+            nextTick(() => {
+                checkoutPanelRef.value?.focusTenderedInput();
+            });
+            break;
+        case 'F11':
+            isCashierInfoOpen.value = false;
+            activatePaymentModeShortcut('card');
+            break;
+        case 'F12':
+            isCashierInfoOpen.value = false;
+            activatePaymentModeShortcut('cash');
+            break;
+        case 'CTRL_ENTER':
+            if (cart.value.length > 0 && !isProcessingSale.value) {
+                completeSale();
+            }
+            break;
+    }
+}
+
+function handleGlobalKeydown(e) {
+    if (e.key === 'Escape') {
+        handleEscape();
+        return;
+    }
+
+    if (e.key === 'Enter' && isSuccessModalOpen.value) {
         e.preventDefault();
         startNewSale();
-    } else if (e.key === 'Enter' && e.target === searchInput.value && searchQuery.value.trim()) {
+        return;
+    }
+
+    // Do NOT intercept Enter or printable typing inside non-search inputs/textarea/select/contenteditable
+    const targetTag = e.target?.tagName?.toLowerCase() || '';
+    const isEditableTarget =
+        ['input', 'textarea', 'select'].includes(targetTag) ||
+        Boolean(e.target?.isContentEditable);
+
+    if (e.key === 'ArrowDown' && e.target === searchInput.value && !isAnyBlockingModalOpen.value) {
+        if (filteredProducts.value.length > 0) {
+            e.preventDefault();
+            focusedGridIndex.value = (focusedGridIndex.value + 1) % filteredProducts.value.length;
+        }
+        return;
+    }
+
+    if (e.key === 'ArrowUp' && e.target === searchInput.value && !isAnyBlockingModalOpen.value) {
+        if (filteredProducts.value.length > 0) {
+            e.preventDefault();
+            focusedGridIndex.value = focusedGridIndex.value <= 0
+                ? filteredProducts.value.length - 1
+                : focusedGridIndex.value - 1;
+        }
+        return;
+    }
+
+    if (e.key === 'Enter' && e.target === searchInput.value) {
         e.preventDefault();
-        handleBarcodeScanned(searchQuery.value.trim());
+        const trimmed = searchQuery.value.trim();
+        if (trimmed) {
+            const lower = trimmed.toLowerCase();
+            const hasExactCode = props.products.some((p) =>
+                (p.barcode && p.barcode.toLowerCase() === lower) ||
+                (p.sku && p.sku.toLowerCase() === lower) ||
+                (Array.isArray(p.variants) && p.variants.some((v) =>
+                    (v.barcode && v.barcode.toLowerCase() === lower) ||
+                    (v.sku && v.sku.toLowerCase() === lower)
+                ))
+            );
+            if (hasExactCode) {
+                handleBarcodeScanned(trimmed);
+                return;
+            }
+            if (focusedGridIndex.value >= 0 && focusedGridIndex.value < filteredProducts.value.length) {
+                handleProductClick(filteredProducts.value[focusedGridIndex.value]);
+                return;
+            }
+            handleBarcodeScanned(trimmed);
+        } else if (focusedGridIndex.value >= 0 && focusedGridIndex.value < filteredProducts.value.length) {
+            handleProductClick(filteredProducts.value[focusedGridIndex.value]);
+        }
+        return;
+    }
+
+    // Shift+F3 opens Camera scanner cleanly without conflicting with F3 Catalog Search
+    if (e.key === 'F3' && e.shiftKey) {
+        e.preventDefault();
+        dispatchShortcut('CAMERA');
+        return;
+    }
+
+    const mappedFKeys = ['F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12'];
+    if (mappedFKeys.includes(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        dispatchShortcut(e.key);
+        return;
+    }
+
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !isEditableTarget) {
+        e.preventDefault();
+        dispatchShortcut('CTRL_ENTER');
+        return;
+    }
+
+    // Also allow Ctrl+Enter from POS checkout numeric/search inputs, but NOT textarea or modal fields
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && targetTag === 'input' && !isAnyBlockingModalOpen.value) {
+        e.preventDefault();
+        dispatchShortcut('CTRL_ENTER');
+        return;
+    }
+
+    // Safe non-hijacking New/Clear alias: Alt+N (Ctrl+N is intentionally NOT intercepted)
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n' && !isEditableTarget) {
+        e.preventDefault();
+        dispatchShortcut('NEW');
     }
 }
 
@@ -698,6 +1278,7 @@ onMounted(() => {
 
 onUnmounted(() => {
     if (clockTimer) clearInterval(clockTimer);
+    dismissToastState(toast.value);
     window.removeEventListener('keydown', handleGlobalKeydown);
 });
 </script>
@@ -735,7 +1316,7 @@ onUnmounted(() => {
                     </svg>
                     <div class="flex-1 leading-snug">{{ toast.message }}</div>
                     <button
-                        @click="toast.show = false"
+                        @click="dismissToast"
                         class="p-1 hover:bg-black/20 rounded-lg transition shrink-0 ml-1 text-white"
                         title="Dismiss"
                     >
@@ -748,109 +1329,22 @@ onUnmounted(() => {
         </transition>
 
         <!-- ============================================== -->
-        <!-- TOP APP BAR (LIGHT & CLEAN THEME)              -->
+        <!-- PHASE 1: DARK NAVY POS HEADER & SHORTCUT BAR   -->
         <!-- ============================================== -->
-        <header class="h-14 bg-white border-b border-slate-200/90 px-2.5 sm:px-4 flex items-center justify-between shrink-0 z-30 shadow-xs gap-2">
-            <div class="flex items-center gap-2 sm:gap-3 min-w-0">
-                <Link
-                    :href="route('dashboard')"
-                    class="p-2 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-600 hover:text-slate-900 border border-slate-200 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 cursor-pointer"
-                    title="Exit POS & Return to Dashboard"
-                >
-                    <svg class="w-4 h-4 text-slate-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18" />
-                    </svg>
-                    <span class="hidden sm:inline">Exit POS</span>
-                </Link>
-
-                <div class="flex items-center gap-2 min-w-0">
-                    <div class="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-600 flex items-center justify-center font-black text-white text-xs shadow-md shadow-indigo-600/25 shrink-0">
-                        POS
-                    </div>
-                    <div class="hidden sm:block min-w-0">
-                        <div class="text-xs font-extrabold text-slate-900 flex items-center gap-1.5 leading-none truncate">
-                            <span class="truncate">Counter Terminal</span>
-                            <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0"></span>
-                        </div>
-                        <div class="text-[10px] text-slate-500 font-mono mt-0.5 truncate">
-                            Seq: <strong class="text-indigo-600">{{ nextOrderNumber }}</strong>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Header Middle: Keyboard Shortcuts Legend (Desktop) -->
-            <div class="hidden lg:flex items-center gap-2 text-[11px] text-slate-500">
-                <span class="px-2 py-0.5 bg-slate-50 rounded border border-slate-200 font-mono font-bold text-slate-700 shadow-2xs">[F2] Search</span>
-                <span class="px-2 py-0.5 bg-indigo-50 rounded border border-indigo-200 font-mono font-bold text-indigo-700 shadow-2xs">[F3] Camera</span>
-                <span class="px-2 py-0.5 bg-slate-50 rounded border border-slate-200 font-mono font-bold text-slate-700 shadow-2xs">[F4] Hold</span>
-                <span class="px-2 py-0.5 bg-emerald-50 rounded border border-emerald-200 font-mono font-bold text-emerald-700 shadow-2xs">[F8] Pay</span>
-            </div>
-
-            <!-- Mobile View Switcher (Catalog vs Cart) on < lg screens -->
-            <div class="lg:hidden inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold shrink-0">
-                <button
-                    type="button"
-                    @click="mobileActiveTab = 'catalog'"
-                    class="px-2.5 py-1 rounded-lg transition cursor-pointer"
-                    :class="mobileActiveTab === 'catalog' ? 'bg-white shadow-xs text-indigo-600' : 'text-slate-600 hover:text-slate-900'"
-                >
-                    Items
-                </button>
-                <button
-                    type="button"
-                    @click="mobileActiveTab = 'cart'"
-                    class="px-2.5 py-1 rounded-lg transition flex items-center gap-1 cursor-pointer"
-                    :class="mobileActiveTab === 'cart' ? 'bg-white shadow-xs text-indigo-600' : 'text-slate-600 hover:text-slate-900'"
-                >
-                    <span>Cart</span>
-                    <span
-                        v-if="cart.length > 0"
-                        class="px-1.5 py-0.2 rounded-full text-[9px] bg-indigo-600 text-white font-extrabold"
-                    >
-                        {{ cart.length }}
-                    </span>
-                </button>
-            </div>
-
-            <!-- Header Right: Clock & Triggers -->
-            <div class="flex items-center gap-1.5 sm:gap-3 shrink-0">
-                <div class="hidden xl:block text-right">
-                    <div class="font-mono text-xs font-bold text-indigo-700 tracking-wider">{{ currentTime }}</div>
-                    <div class="text-[9px] text-slate-400 uppercase tracking-widest font-semibold">Terminal Clock</div>
-                </div>
-
-                <!-- Parked Carts Trigger -->
-                <button
-                    @click="isParkedModalOpen = true"
-                    class="relative p-2 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-700 hover:text-amber-700 border border-slate-200 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 cursor-pointer"
-                    title="Parked / Held Carts"
-                >
-                    <svg class="w-4 h-4 text-slate-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
-                    <span class="hidden md:inline">Held Carts</span>
-                    <span
-                        v-if="parkedCarts.length > 0"
-                        class="absolute -top-1 -right-1 px-1.5 py-0.2 rounded-full bg-amber-500 text-white font-black text-[9px] shadow-sm"
-                    >
-                        {{ parkedCarts.length }}
-                    </span>
-                </button>
-
-                <!-- Recent Orders Trigger -->
-                <button
-                    @click="isRecentModalOpen = true"
-                    class="p-2 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-700 hover:text-slate-900 border border-slate-200 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 cursor-pointer"
-                    title="Recent Sales & Receipts"
-                >
-                    <svg class="w-4 h-4 text-slate-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
-                    </svg>
-                    <span class="hidden md:inline">Recent Sales</span>
-                </button>
-            </div>
-        </header>
+        <PosHeader
+            :next-order-number="nextOrderNumber"
+            :current-time="currentTime"
+            :warehouses="warehouses"
+            v-model:active-warehouse-id="activeWarehouseId"
+            :parked-count="parkedCarts.length"
+            :cart-count="cart.length"
+            v-model:mobile-active-tab="mobileActiveTab"
+            :is-processing-sale="isProcessingSale"
+            v-model:is-cashier-info-open="isCashierInfoOpen"
+            @open-parked="isParkedModalOpen = true"
+            @open-recent="isRecentModalOpen = true"
+            @shortcut="dispatchShortcut"
+        />
 
         <!-- MAIN LAYOUT: LEFT CATALOG + RIGHT CART -->
         <div class="flex-1 flex flex-col lg:flex-row overflow-hidden min-h-0 bg-slate-100 relative">
@@ -863,87 +1357,167 @@ onUnmounted(() => {
             >
                 <!-- Search & Filters Toolbar -->
                 <div class="p-2.5 sm:p-3 bg-white border-b border-slate-200 space-y-2 shrink-0 shadow-2xs">
-                    <div class="flex items-center gap-1.5 sm:gap-2">
-                        <!-- Barcode & Search Input -->
-                        <div class="relative flex-1 min-w-0">
+                    <div class="flex flex-wrap sm:flex-nowrap items-center gap-1.5 sm:gap-2">
+                        <!-- Barcode / SKU / Product Search Input (F2) -->
+                        <div class="relative flex-1 min-w-[200px] flex items-center bg-slate-900 rounded-xl p-0.5 shadow-xs ring-1 ring-slate-900/10 focus-within:ring-2 focus-within:ring-blue-500">
+                            <div class="pl-2.5 pr-1.5 flex items-center gap-1.5 text-slate-300 pointer-events-none shrink-0">
+                                <BarcodeIcon class="w-4 h-4 text-teal-400" />
+                                <kbd class="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-200">
+                                    F2
+                                </kbd>
+                            </div>
                             <input
                                 ref="searchInput"
                                 v-model="searchQuery"
                                 type="text"
-                                placeholder="Search products, SKU or barcode..."
-                                class="w-full bg-slate-50 border border-slate-200 focus:border-indigo-500 rounded-xl pl-9 pr-8 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:ring-1 focus:ring-indigo-500 font-medium"
+                                data-barcode-scanner="true"
+                                placeholder="Scan barcode, enter SKU or search product..."
+                                class="w-full bg-white border-0 rounded-lg pl-2.5 pr-7 py-1.5 sm:py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:ring-0 font-medium"
                             />
-                            <div class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-slate-400">
-                                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                                </svg>
-                            </div>
                             <button
                                 v-if="searchQuery"
-                                @click="searchQuery = ''; searchInput.focus()"
-                                class="absolute inset-y-0 right-0 pr-2.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer"
+                                type="button"
+                                @click="searchQuery = ''; focusedGridIndex = -1; searchInput?.focus()"
+                                class="absolute right-2 inset-y-0 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer text-sm font-bold"
+                                title="Clear search"
                             >
                                 &times;
                             </button>
                         </div>
 
-                        <!-- Camera Barcode Scan Trigger -->
+                        <!-- Scan Focus Action (F2) -->
+                        <button
+                            type="button"
+                            @click="searchInput?.focus()"
+                            class="px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 font-bold text-xs flex items-center gap-1.5 transition shrink-0 cursor-pointer"
+                            title="Focus barcode scanner input (F2)"
+                        >
+                            <BarcodeIcon class="w-3.5 h-3.5 text-teal-600" />
+                            <span class="hidden md:inline">Scan</span>
+                        </button>
+
+                        <!-- F3 Product Catalog Modal Button -->
+                        <button
+                            type="button"
+                            @click="isCatalogModalOpen = true"
+                            class="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center gap-1.5 transition shrink-0 shadow-xs shadow-blue-600/20 cursor-pointer"
+                            title="Open full product catalog modal (F3)"
+                        >
+                            <SearchIcon class="w-3.5 h-3.5" />
+                            <span>Catalog</span>
+                            <kbd class="hidden sm:inline-flex px-1 py-0.5 rounded bg-blue-500/70 text-[10px] font-bold text-white">F3</kbd>
+                        </button>
+
+                        <!-- Camera Barcode Scan Trigger (Shift+F3) -->
                         <button
                             type="button"
                             @click="isCameraModalOpen = true"
-                            class="p-2 sm:px-2.5 sm:py-2 rounded-xl bg-slate-50 hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 text-slate-700 hover:text-indigo-600 font-semibold text-xs flex items-center gap-1.5 transition shrink-0 shadow-2xs cursor-pointer"
-                            title="Scan Barcode with Camera (F3)"
+                            class="p-2 sm:px-2.5 sm:py-2 rounded-xl bg-slate-50 hover:bg-teal-50 border border-slate-200 hover:border-teal-300 text-slate-700 hover:text-teal-700 font-semibold text-xs flex items-center gap-1.5 transition shrink-0 shadow-2xs cursor-pointer"
+                            title="Scan Barcode with Camera (Shift+F3)"
                         >
-                            <svg class="w-4 h-4 text-indigo-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" />
-                            </svg>
-                            <span class="hidden sm:inline">Camera</span>
+                            <CameraIcon class="w-4 h-4 text-teal-600" />
+                            <span class="hidden xl:inline">Camera</span>
+                        </button>
+
+                        <!-- Refresh Catalog -->
+                        <button
+                            type="button"
+                            @click="refreshCatalog"
+                            :disabled="isCatalogLoading"
+                            class="p-2 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-600 hover:text-blue-600 transition shrink-0 cursor-pointer disabled:opacity-50"
+                            title="Refresh product catalog"
+                        >
+                            <RefreshIcon class="w-4 h-4" :class="{ 'animate-spin text-blue-600': isCatalogLoading }" />
                         </button>
 
                         <!-- Brand Filter -->
                         <select
                             v-if="brands.length > 0"
                             v-model="selectedBrand"
-                            class="bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs py-2 px-2 sm:px-3 focus:border-indigo-500 focus:ring-0 max-w-[100px] sm:max-w-[130px] shrink-0 font-medium truncate"
+                            class="bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs py-2 px-2 sm:px-3 focus:border-blue-500 focus:ring-0 max-w-[110px] sm:max-w-[140px] shrink-0 font-medium truncate"
                         >
                             <option value="all">All Brands</option>
                             <option v-for="b in brands" :key="b.id" :value="b.name">{{ b.name }}</option>
                         </select>
                     </div>
 
-                    <!-- Horizontally Scrollable Category Pills -->
-                    <div class="flex items-center gap-1.5 overflow-x-auto pb-1 custom-scrollbar text-xs">
-                        <button
-                            @click="selectedCategory = 'all'"
-                            class="px-2.5 sm:px-3 py-1.5 rounded-lg font-bold shrink-0 transition-all text-xs whitespace-nowrap cursor-pointer"
-                            :class="selectedCategory === 'all' ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/30' : 'bg-slate-50 text-slate-600 hover:bg-slate-200 border border-slate-200'"
+                    <!-- Category Pills & Warehouse Honesty Context -->
+                    <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-1.5 overflow-x-auto pb-1 custom-scrollbar text-xs flex-1 min-w-0">
+                            <button
+                                type="button"
+                                @click="selectedCategory = 'all'"
+                                class="px-2.5 sm:px-3 py-1.5 rounded-lg font-bold shrink-0 transition-all text-xs whitespace-nowrap cursor-pointer"
+                                :class="selectedCategory === 'all' ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/25' : 'bg-slate-50 text-slate-600 hover:bg-slate-200 border border-slate-200'"
+                            >
+                                All Categories ({{ products.length }})
+                            </button>
+                            <button
+                                v-for="cat in categories"
+                                :key="cat.id"
+                                type="button"
+                                @click="selectedCategory = cat.id"
+                                class="px-2.5 sm:px-3 py-1.5 rounded-lg font-semibold shrink-0 transition-all text-xs whitespace-nowrap cursor-pointer"
+                                :class="selectedCategory === cat.id ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/25' : 'bg-slate-50 text-slate-600 hover:bg-slate-200 border border-slate-200'"
+                            >
+                                {{ cat.name }}
+                            </button>
+                        </div>
+
+                        <div
+                            class="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-[11px] font-semibold text-slate-600 shrink-0"
+                            title="Checkout deducts from the active warehouse. Stock badges reflect catalog availability; server validates exact warehouse stock on sale."
                         >
-                            All Categories ({{ products.length }})
-                        </button>
+                            <WarehouseIcon class="w-3.5 h-3.5 text-teal-600" />
+                            <span class="truncate max-w-[120px]">{{ activeWarehouseName }}</span>
+                        </div>
+                    </div>
+
+                    <!-- Catalog Load Error Banner -->
+                    <div
+                        v-if="catalogError"
+                        class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium"
+                    >
+                        <span>{{ catalogError }}</span>
                         <button
-                            v-for="cat in categories"
-                            :key="cat.id"
-                            @click="selectedCategory = cat.id"
-                            class="px-2.5 sm:px-3 py-1.5 rounded-lg font-semibold shrink-0 transition-all text-xs whitespace-nowrap cursor-pointer"
-                            :class="selectedCategory === cat.id ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/30' : 'bg-slate-50 text-slate-600 hover:bg-slate-200 border border-slate-200'"
+                            type="button"
+                            @click="refreshCatalog"
+                            class="px-2 py-0.5 rounded bg-rose-600 text-white font-bold hover:bg-rose-700 cursor-pointer shrink-0"
                         >
-                            {{ cat.name }}
+                            Retry
                         </button>
                     </div>
                 </div>
 
                 <!-- Product Catalog Grid with Images -->
                 <div class="flex-1 overflow-y-auto p-2.5 sm:p-3 custom-scrollbar">
+                    <!-- Loading State -->
                     <div
-                        v-if="filteredProducts.length > 0"
+                        v-if="isCatalogLoading && products.length === 0"
                         class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-2 sm:gap-3"
                     >
                         <div
-                            v-for="p in filteredProducts"
+                            v-for="idx in 10"
+                            :key="idx"
+                            class="bg-white border border-slate-200 rounded-xl sm:rounded-2xl p-2.5 animate-pulse space-y-2"
+                        >
+                            <div class="w-full h-24 sm:h-28 rounded-lg bg-slate-200/70"></div>
+                            <div class="h-3 w-2/3 rounded bg-slate-200/70"></div>
+                            <div class="h-4 w-full rounded bg-slate-200/70"></div>
+                            <div class="h-4 w-1/2 rounded bg-slate-200/70"></div>
+                        </div>
+                    </div>
+
+                    <div
+                        v-else-if="filteredProducts.length > 0"
+                        class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-2 sm:gap-3"
+                    >
+                        <div
+                            v-for="(p, idx) in filteredProducts"
                             :key="p.id"
-                            @click="handleProductClick(p)"
-                            class="group relative bg-white hover:bg-slate-50/80 border border-slate-200/90 hover:border-indigo-400 rounded-xl sm:rounded-2xl p-2 sm:p-2.5 flex flex-col justify-between transition-all duration-150 cursor-pointer shadow-xs hover:shadow-md hover:shadow-indigo-500/10 active:scale-[0.98]"
+                            @click="focusedGridIndex = idx; handleProductClick(p)"
+                            class="group relative bg-white hover:bg-slate-50/80 rounded-xl sm:rounded-2xl p-2 sm:p-2.5 flex flex-col justify-between transition-all duration-150 cursor-pointer shadow-xs hover:shadow-md hover:shadow-blue-500/10 active:scale-[0.98] border"
+                            :class="focusedGridIndex === idx ? 'border-blue-600 ring-2 ring-blue-500/30 bg-blue-50/20' : 'border-slate-200/90 hover:border-blue-400'"
                         >
                             <div>
                                 <!-- Product Image Container -->
@@ -963,30 +1537,31 @@ onUnmounted(() => {
                                         <span class="text-[9px] font-bold uppercase tracking-wider text-slate-400 truncate max-w-full px-1">{{ p.category_name }}</span>
                                     </div>
 
-                                    <!-- In-Stock Badge Overlay -->
+                                    <!-- Honest Catalog Availability Badge -->
                                     <span
                                         class="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md font-black uppercase text-[9px] tracking-tight shadow-xs"
-                                        :class="p.stock > 0 ? 'bg-emerald-500 text-white' : 'bg-rose-500 text-white'"
+                                        :class="p.stock > 0 ? 'bg-teal-600 text-white' : 'bg-rose-500 text-white'"
+                                        title="Aggregated catalog availability; warehouse stock validated on checkout"
                                     >
-                                        {{ p.stock > 0 ? `${p.stock}` : 'Out' }}
+                                        {{ p.stock > 0 ? `Avail: ${p.stock}` : 'Out' }}
                                     </span>
                                 </div>
 
                                 <!-- Category & Brand -->
                                 <div class="flex items-center justify-between text-[10px] text-slate-400 font-semibold mb-0.5">
                                     <span class="truncate">{{ p.category_name }}</span>
-                                    <span v-if="p.brand_name" class="text-indigo-600 truncate ml-1">{{ p.brand_name }}</span>
+                                    <span v-if="p.brand_name" class="text-blue-600 truncate ml-1">{{ p.brand_name }}</span>
                                 </div>
 
                                 <!-- Product Title -->
-                                <h4 class="text-xs font-bold text-slate-900 group-hover:text-indigo-600 line-clamp-2 leading-tight transition-colors min-h-[2rem]">
+                                <h4 class="text-xs font-bold text-slate-900 group-hover:text-blue-600 line-clamp-2 leading-tight transition-colors min-h-[2rem]">
                                     {{ p.name }}
                                 </h4>
 
                                 <!-- SKU & Warranty info -->
                                 <div class="text-[10px] text-slate-400 font-mono mt-0.5 truncate">
                                     {{ p.sku }}
-                                    <span v-if="p.warranty_days > 0" class="text-indigo-600 font-sans ml-1">• {{ p.warranty_days }}d War.</span>
+                                    <span v-if="p.warranty_days > 0" class="text-teal-700 font-sans ml-1">&bull; {{ p.warranty_days }}d War.</span>
                                 </div>
                             </div>
 
@@ -997,13 +1572,13 @@ onUnmounted(() => {
                                 </div>
                                 <span
                                     v-if="p.has_variants"
-                                    class="text-[9px] font-bold px-1.5 py-0.5 rounded-lg bg-violet-50 text-violet-700 border border-violet-200 shrink-0"
+                                    class="text-[9px] font-bold px-1.5 py-0.5 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 shrink-0"
                                 >
                                     Variants
                                 </span>
                                 <span
                                     v-else
-                                    class="w-5 h-5 sm:w-6 sm:h-6 rounded-lg bg-slate-100 group-hover:bg-indigo-600 text-slate-600 group-hover:text-white flex items-center justify-center transition-colors font-bold text-xs sm:text-sm shadow-2xs"
+                                    class="w-5 h-5 sm:w-6 sm:h-6 rounded-lg bg-slate-100 group-hover:bg-blue-600 text-slate-600 group-hover:text-white flex items-center justify-center transition-colors font-bold text-xs sm:text-sm shadow-2xs"
                                 >
                                     +
                                 </span>
@@ -1019,7 +1594,24 @@ onUnmounted(() => {
                             </svg>
                         </div>
                         <p class="text-sm font-bold text-slate-700">No matching products</p>
-                        <p class="text-xs text-slate-500 mt-1">Try searching a different keyword or scan a barcode</p>
+                        <p class="text-xs text-slate-500 mt-1">Try searching a different keyword, clearing filters, or pressing F3 for the catalog modal</p>
+                        <div class="mt-3 flex items-center gap-2">
+                            <button
+                                v-if="searchQuery || selectedCategory !== 'all' || selectedBrand !== 'all'"
+                                type="button"
+                                @click="resetCatalogFilters"
+                                class="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-blue-400 text-xs font-bold text-slate-700 hover:text-blue-600 transition cursor-pointer"
+                            >
+                                Reset Filters
+                            </button>
+                            <button
+                                type="button"
+                                @click="isCatalogModalOpen = true"
+                                class="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-xs font-bold text-white transition cursor-pointer"
+                            >
+                                Open F3 Catalog
+                            </button>
+                        </div>
                     </div>
                 </div>
 
@@ -1029,11 +1621,11 @@ onUnmounted(() => {
                     class="lg:hidden p-2.5 bg-white border-t border-slate-200 shadow-lg flex items-center justify-between gap-2 shrink-0 z-20"
                 >
                     <div class="flex items-center gap-2 min-w-0">
-                        <div class="w-8 h-8 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-700 font-extrabold text-xs flex items-center justify-center shrink-0">
-                            {{ cart.length }}
+                        <div class="w-8 h-8 rounded-xl bg-slate-900 text-teal-400 font-extrabold text-xs flex items-center justify-center shrink-0">
+                            {{ totalQuantity }}
                         </div>
                         <div class="truncate">
-                            <div class="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Payable Total</div>
+                            <div class="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Payable Total ({{ cart.length }} items)</div>
                             <div class="text-sm font-black text-emerald-600 font-mono leading-none">
                                 <CurrencyDisplay :amount="calculatedTotal" />
                             </div>
@@ -1042,7 +1634,7 @@ onUnmounted(() => {
                     <button
                         type="button"
                         @click="mobileActiveTab = 'cart'"
-                        class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition flex items-center gap-1.5 shadow-sm shadow-indigo-600/30 shrink-0 cursor-pointer"
+                        class="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition flex items-center gap-1.5 shadow-sm shadow-blue-600/30 shrink-0 cursor-pointer"
                     >
                         <span>View Cart &amp; Pay</span>
                         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -1053,18 +1645,18 @@ onUnmounted(() => {
             </div>
 
             <!-- ============================================== -->
-            <!-- RIGHT PANEL: CART & CHECKOUT LANE (CLEAN WHITE) -->
+            <!-- RIGHT PANEL: CART WORKSPACE & CHECKOUT LANE    -->
             <!-- ============================================== -->
             <div
                 :class="mobileActiveTab === 'cart' ? 'flex' : 'hidden lg:flex'"
-                class="w-full lg:w-[460px] xl:w-[480px] flex-col bg-white shrink-0 border-l border-slate-200 shadow-sm min-h-0 flex-1 lg:flex-initial overflow-hidden"
+                class="w-full lg:w-[460px] xl:w-[500px] flex-col bg-white shrink-0 border-l border-slate-200 shadow-sm min-h-0 flex-1 lg:flex-initial overflow-hidden"
             >
                 <!-- Mobile Return to Catalog Bar -->
                 <div class="lg:hidden px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
                     <button
                         type="button"
                         @click="mobileActiveTab = 'catalog'"
-                        class="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                        class="inline-flex items-center gap-1.5 text-xs font-bold text-blue-600 hover:text-blue-800 cursor-pointer"
                     >
                         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
@@ -1072,350 +1664,86 @@ onUnmounted(() => {
                         <span>Add More Products</span>
                     </button>
                     <span class="text-xs font-mono font-bold text-slate-700">
-                        {{ cart.length }} item(s) in cart
+                        {{ cart.length }} item(s) &bull; {{ totalQuantity }} qty
                     </span>
                 </div>
-                <!-- Customer Selection / Quick Mobile Bar -->
-                <div class="p-3 bg-white border-b border-slate-200 relative z-20">
-                    <div class="flex items-center justify-between gap-2">
-                        <!-- Standard Customer Selector (Walk-in Customer / List) -->
-                        <div v-if="!isAddingCustomer" class="relative flex-1">
-                            <button
-                                @click="isCustomerDropdownOpen = !isCustomerDropdownOpen"
-                                type="button"
-                                class="w-full flex items-center justify-between px-3 py-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-xs text-left transition shadow-2xs"
-                            >
-                                <div class="flex items-center gap-2 truncate">
-                                    <div class="w-6 h-6 rounded-full bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold text-[10px] shrink-0">
-                                        {{ selectedCustomer?.name?.charAt(0) || 'C' }}
-                                    </div>
-                                    <div class="truncate">
-                                        <div class="font-bold text-slate-900 truncate">{{ selectedCustomer?.name || 'Walk-in Customer' }}</div>
-                                        <div class="text-[10px] text-slate-500 truncate">{{ selectedCustomer?.phone || 'Cash Counter' }}</div>
-                                    </div>
-                                </div>
-                                <span class="text-slate-400 text-xs ml-1">&dtrif;</span>
-                            </button>
 
-                            <!-- Customer Dropdown Popover -->
-                            <div
-                                v-if="isCustomerDropdownOpen"
-                                class="absolute top-full left-0 right-0 mt-1 bg-white border border-slate-200 rounded-xl shadow-xl p-2 z-50 text-xs"
-                            >
-                                <input
-                                    v-model="customerSearch"
-                                    type="text"
-                                    class="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 mb-2 focus:border-indigo-500 focus:ring-0"
-                                    autofocus
-                                />
-                                <div class="max-h-48 overflow-y-auto space-y-1 custom-scrollbar">
-                                    <button
-                                        v-for="c in filteredCustomers"
-                                        :key="c.id"
-                                        @click="selectCustomer(c)"
-                                        class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 transition flex items-center justify-between"
-                                        :class="c.id === activeCustomerId ? 'bg-indigo-50 text-indigo-700 font-bold' : 'text-slate-700'"
-                                    >
-                                        <span class="truncate">{{ c.name }}</span>
-                                        <span class="text-[10px] text-slate-400 font-mono">{{ c.phone }}</span>
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
+                <!-- PHASE 3: Scoped Cart Workspace & Discount/Summary Panel -->
+                <PosCartPanel
+                    ref="cartPanelRef"
+                    :cart="cart"
+                    :total-quantity="totalQuantity"
+                    :parked-count="parkedCarts.length"
+                    :selected-customer="selectedCustomer"
+                    :active-customer-id="activeCustomerId"
+                    :filtered-customers="filteredCustomers"
+                    v-model:customer-search="customerSearch"
+                    v-model:is-customer-dropdown-open="isCustomerDropdownOpen"
+                    :is-adding-customer="isAddingCustomer"
+                    v-model:customer-phone-input="customerPhoneInput"
+                    :is-saving-customer="isSavingCustomer"
+                    v-model:discount-type="discountType"
+                    v-model:discount-value="discountValue"
+                    v-model:tax-percent="taxPercent"
+                    :subtotal="subtotal"
+                    :discount-amount="discountAmount"
+                    :tax-amount="taxAmount"
+                    :rounding-diff="roundingDiff"
+                    :calculated-total="calculatedTotal"
+                    :active-warehouse-name="activeWarehouseName"
+                    :apply-vat="applyVat"
+                    :show-summary="false"
+                    @select-customer="selectCustomer"
+                    @enable-add-customer="enableAddingCustomer"
+                    @cancel-add-customer="cancelAddingCustomer"
+                    @save-quick-customer="saveQuickCustomerPhone"
+                    @update-qty="updateQuantity"
+                    @set-qty="setItemQuantity"
+                    @remove-item="removeCartItem"
+                    @clear-cart="clearCart"
+                    @park-cart="parkCurrentCart"
+                    @open-parked="isParkedModalOpen = true"
+                    @focus-scan="dispatchShortcut('F2')"
+                    @open-catalog="dispatchShortcut('F3')"
+                />
 
-                        <!-- Quick Mobile Number Field (Replaces Walk-in field when + Customer clicked) -->
-                        <div v-else class="flex-1 relative flex items-center gap-1.5">
-                            <div class="relative flex-1">
-                                <div class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-indigo-500">
-                                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z" />
-                                    </svg>
-                                </div>
-                                <input
-                                    ref="customerPhoneInputRef"
-                                    v-model="customerPhoneInput"
-                                    type="tel"
-                                    @keydown.enter.prevent="saveQuickCustomerPhone"
-                                    @keydown.esc.prevent="cancelAddingCustomer"
-                                    class="w-full pl-8 pr-2 py-2 rounded-xl border-2 border-indigo-500 bg-white text-xs font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-200 transition"
-                                />
-                            </div>
-                            <button
-                                @click="saveQuickCustomerPhone"
-                                type="button"
-                                :disabled="!customerPhoneInput.trim() || isSavingCustomer"
-                                class="px-2.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition disabled:opacity-40 flex items-center justify-center shrink-0 shadow-xs"
-                                title="Confirm Customer"
-                            >
-                                <svg v-if="!isSavingCustomer" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7" />
-                                </svg>
-                                <span v-else class="text-[10px]">...</span>
-                            </button>
-                        </div>
-
-                        <!-- Toggle Button -->
-                        <button
-                            v-if="!isAddingCustomer"
-                            @click="enableAddingCustomer"
-                            type="button"
-                            class="px-3 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 text-indigo-600 hover:text-indigo-800 border border-slate-200 text-xs font-bold transition shrink-0 flex items-center gap-1 shadow-2xs"
-                            title="Add Customer by Mobile"
-                        >
-                            <span>+ Customer</span>
-                        </button>
-                        <button
-                            v-else
-                            @click="cancelAddingCustomer"
-                            type="button"
-                            class="px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-rose-50 hover:text-rose-600 text-slate-600 border border-slate-200 text-xs font-bold transition shrink-0 flex items-center justify-center"
-                            title="Cancel"
-                        >
-                            <span class="text-sm leading-none">&times;</span>
-                        </button>
-                    </div>
-                </div>
-
-                <!-- Cart Items Scrollable List -->
-                <div class="flex-1 overflow-y-auto p-2.5 sm:p-3 space-y-2 custom-scrollbar bg-slate-50/50 min-h-0">
-                    <div
-                        v-for="(item, idx) in cart"
-                        :key="item.key"
-                        class="bg-white border rounded-xl p-2.5 flex items-center justify-between gap-3 text-xs shadow-xs transition"
-                        :class="[
-                            item.stock !== undefined && item.quantity > item.stock
-                                ? 'border-rose-400 bg-rose-50/20 ring-1 ring-rose-400'
-                                : (item.stock !== undefined && item.quantity >= item.stock ? 'border-amber-300 bg-amber-50/10' : 'border-slate-200/90 hover:border-slate-300')
-                        ]"
-                    >
-                        <div class="flex-1 min-w-0">
-                            <div class="font-bold text-slate-900 truncate">{{ item.name }}</div>
-                            <div v-if="item.variant_name" class="text-[10px] text-violet-600 font-semibold truncate">
-                                {{ item.variant_name }}
-                            </div>
-                            <div class="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-slate-400 font-mono mt-0.5">
-                                <span>{{ item.sku }} • <CurrencyDisplay :amount="item.unit_price" /> / {{ item.unit }}</span>
-                                <span v-if="item.stock !== undefined" :class="item.quantity >= item.stock ? 'text-amber-600 font-bold' : 'text-slate-400'">
-                                    (Stock: {{ item.stock }})
-                                </span>
-                            </div>
-                            <div v-if="item.stock !== undefined && item.quantity >= item.stock" class="text-[10px] text-amber-600 font-bold mt-0.5">
-                                Max available stock reached
-                            </div>
-                        </div>
-
-                        <!-- Stepper Quantity Control -->
-                        <div class="flex items-center gap-1 shrink-0 bg-slate-50 border border-slate-200 rounded-lg p-0.5">
-                            <button
-                                @click="updateQuantity(item, -1)"
-                                type="button"
-                                class="w-6 h-6 rounded flex items-center justify-center text-slate-600 hover:bg-slate-200 font-bold transition cursor-pointer"
-                                title="Decrease quantity"
-                            >
-                                -
-                            </button>
-                            <input
-                                v-model.number="item.quantity"
-                                @input="validateItemQuantity(item)"
-                                @change="validateItemQuantity(item)"
-                                type="number"
-                                step="1"
-                                min="1"
-                                :max="item.stock"
-                                class="w-10 text-center bg-transparent border-0 p-0 text-xs font-bold text-slate-900 focus:ring-0"
-                            />
-                            <button
-                                @click="updateQuantity(item, 1)"
-                                :disabled="item.stock !== undefined && item.quantity >= item.stock"
-                                type="button"
-                                class="w-6 h-6 rounded flex items-center justify-center text-slate-600 hover:bg-slate-200 disabled:opacity-30 disabled:cursor-not-allowed font-bold transition cursor-pointer"
-                                :title="item.stock !== undefined && item.quantity >= item.stock ? `Stock limit of ${item.stock} reached` : 'Increase quantity'"
-                            >
-                                +
-                            </button>
-                        </div>
-
-                        <!-- Item Total & Delete -->
-                        <div class="text-right shrink-0">
-                            <div class="font-extrabold text-slate-900 font-mono">
-                                <CurrencyDisplay :amount="item.quantity * item.unit_price" />
-                            </div>
-                            <button
-                                @click="removeCartItem(idx)"
-                                type="button"
-                                class="text-[10px] text-rose-500 hover:text-rose-700 font-semibold mt-0.5 cursor-pointer"
-                            >
-                                Remove
-                            </button>
-                        </div>
-                    </div>
-
-                    <!-- Cart Empty State -->
-                    <div v-if="cart.length === 0" class="h-full flex flex-col items-center justify-center text-center p-6 text-slate-400">
-                        <div class="w-14 h-14 rounded-2xl bg-white border border-slate-200 flex items-center justify-center mb-2 text-slate-300 shadow-sm">
-                            <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3 3h2l.4 2M7 13h10l4-8H5.4M7 13L5.4 5M7 13l-2.293 2.293c-.63.63-.184 1.707.707 1.707H17m0 0a2 2 0 100 4 2 2 0 000-4zm-8 2a2 2 0 11-4 0 2 2 0 014 0z" />
-                            </svg>
-                        </div>
-                        <p class="text-xs font-bold text-slate-600">Your POS cart is empty</p>
-                        <p class="text-[10px] text-slate-400 mt-0.5">Click products on the left or scan barcode to add</p>
-                    </div>
-                </div>
-
-                <!-- Financial Breakdown & Fast Checkout Area -->
-                <div class="p-2.5 sm:p-3 bg-white border-t border-slate-200 space-y-2 text-xs shadow-sm shrink-0 overflow-y-auto max-h-[50vh] lg:max-h-none">
-                    <!-- Discount & VAT Row -->
-                    <div class="grid grid-cols-2 gap-2 pb-2 border-b border-slate-100">
-                        <div>
-                            <div class="flex items-center justify-between text-[11px] text-slate-500 mb-1">
-                                <span class="font-semibold">Discount</span>
-                                <div class="flex items-center gap-1 font-bold">
-                                    <button
-                                        @click="discountType = 'fixed'"
-                                        class="px-1.5 py-0.2 rounded text-[10px] cursor-pointer"
-                                        :class="discountType === 'fixed' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'"
-                                    >৳</button>
-                                    <button
-                                        @click="discountType = 'percent'"
-                                        class="px-1.5 py-0.2 rounded text-[10px] cursor-pointer"
-                                        :class="discountType === 'percent' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'"
-                                    >%</button>
-                                </div>
-                            </div>
-                            <input
-                                v-model.number="discountValue"
-                                type="number"
-                                min="0"
-                                class="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-500 focus:ring-0 font-semibold"
-                            />
-                        </div>
-
-                        <div>
-                            <div class="text-[11px] font-semibold text-slate-500 mb-1">VAT / Tax (%)</div>
-                            <input
-                                v-model.number="taxPercent"
-                                type="number"
-                                min="0"
-                                class="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-500 focus:ring-0 font-semibold"
-                            />
-                        </div>
-                    </div>
-
-                    <!-- Summary Lines -->
-                    <div class="space-y-1 text-xs text-slate-500">
-                        <div class="flex justify-between">
-                            <span>Subtotal:</span>
-                            <span class="font-semibold text-slate-800"><CurrencyDisplay :amount="subtotal" /></span>
-                        </div>
-                        <div v-if="discountAmount > 0" class="flex justify-between text-emerald-600 font-semibold">
-                            <span>Discount:</span>
-                            <span>-<CurrencyDisplay :amount="discountAmount" /></span>
-                        </div>
-                        <div v-if="taxAmount > 0" class="flex justify-between">
-                            <span>Tax:</span>
-                            <span>+<CurrencyDisplay :amount="taxAmount" /></span>
-                        </div>
-                        <div v-if="roundingDiff !== 0" class="flex justify-between text-[10px] text-slate-400">
-                            <span>Rounding adjustment:</span>
-                            <span>{{ roundingDiff > 0 ? '+' : '' }}{{ roundingDiff.toFixed(2) }}</span>
-                        </div>
-                    </div>
-
-                    <!-- Grand Total Banner -->
-                    <div class="p-2.5 sm:p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between">
-                        <div>
-                            <span class="text-[10px] uppercase font-bold text-slate-500 tracking-wider block">Net Payable Total</span>
-                            <span class="text-[10px] text-indigo-600 font-semibold">{{ cart.length }} items on ticket</span>
-                        </div>
-                        <div class="text-xl sm:text-2xl font-black text-emerald-600 font-mono">
-                            <CurrencyDisplay :amount="calculatedTotal" />
-                        </div>
-                    </div>
-
-                    <!-- Payment Account & Tendered Input -->
-                    <div class="grid grid-cols-2 gap-2 pt-1">
-                        <div>
-                            <label class="block text-[10px] uppercase font-bold text-slate-500 mb-1">Deposit Account</label>
-                            <select
-                                v-model="selectedAccountId"
-                                class="w-full bg-slate-50 border border-slate-200 rounded-lg py-1 px-2 text-xs text-slate-900 font-medium focus:border-indigo-500 focus:ring-0 truncate"
-                            >
-                                <option v-for="acc in financialAccounts" :key="acc.id" :value="acc.id">
-                                    {{ acc.name }} ({{ acc.type }})
-                                </option>
-                            </select>
-                        </div>
-
-                        <div>
-                            <div class="flex items-center justify-between text-[10px] uppercase font-bold text-slate-500 mb-1">
-                                <span>Cash Tendered</span>
-                                <button @click="setTendered('exact')" class="text-indigo-600 hover:text-indigo-800 font-bold lowercase cursor-pointer">exact</button>
-                            </div>
-                            <input
-                                v-model.number="tenderedAmount"
-                                type="number"
-                                min="0"
-                                class="w-full bg-slate-50 border border-slate-200 rounded-lg py-1 px-2 text-xs text-slate-900 font-bold text-right focus:border-indigo-500 focus:ring-0"
-                            />
-                        </div>
-                    </div>
-
-                    <!-- Quick Cash Amounts & Return Change -->
-                    <div class="flex items-center justify-between gap-1 pt-1 text-[11px]">
-                        <div class="flex items-center gap-1 flex-wrap">
-                            <button
-                                v-for="amt in [500, 1000, 2000]"
-                                :key="amt"
-                                @click="setTendered(amt)"
-                                type="button"
-                                class="px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-bold border border-slate-200 transition cursor-pointer"
-                            >
-                                {{ amt }}
-                            </button>
-                        </div>
-                        <div v-if="changeToReturn > 0" class="text-right shrink-0">
-                            <span class="text-[10px] text-slate-500 mr-1">Change:</span>
-                            <span class="font-extrabold text-emerald-600 text-xs font-mono"><CurrencyDisplay :amount="changeToReturn" /></span>
-                        </div>
-                    </div>
-
-                    <!-- Action Buttons -->
-                    <div class="grid grid-cols-4 gap-1.5 sm:gap-2 pt-1.5 sm:pt-2">
-                        <button
-                            @click="clearCart"
-                            type="button"
-                            :disabled="cart.length === 0"
-                            class="col-span-1 py-2 sm:py-2.5 rounded-xl bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-600 font-bold text-xs border border-slate-200 transition disabled:opacity-40 cursor-pointer"
-                        >
-                            Clear
-                        </button>
-
-                        <button
-                            @click="parkCurrentCart"
-                            type="button"
-                            :disabled="cart.length === 0"
-                            class="col-span-1 py-2 sm:py-2.5 rounded-xl bg-slate-100 hover:bg-amber-50 text-slate-700 hover:text-amber-700 font-bold text-xs border border-slate-200 transition disabled:opacity-40 cursor-pointer truncate"
-                            title="Hold Cart [F4]"
-                        >
-                            Hold<span class="hidden sm:inline"> [F4]</span>
-                        </button>
-
-                        <button
-                            @click="completeSale"
-                            type="button"
-                            :disabled="cart.length === 0 || isProcessingSale"
-                            class="col-span-2 py-2 sm:py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm shadow-md shadow-emerald-600/30 transition-all disabled:opacity-40 flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                            <svg v-if="isProcessingSale" class="w-4 h-4 animate-spin text-white" fill="none" viewBox="0 0 24 24">
-                                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
-                            </svg>
-                            <span v-else>Pay &amp; Print<span class="hidden sm:inline"> [F8]</span></span>
-                        </button>
-                    </div>
-                </div>
+                <!-- PHASE 4: Payment Summary, BDT Tenders (Cash/Card/MFS/Multi-Tender) & Split Panel -->
+                <PosCheckoutPanel
+                    ref="checkoutPanelRef"
+                    :payment-mode="paymentMode"
+                    v-model:selected-account-id="selectedAccountId"
+                    :financial-accounts="financialAccounts"
+                    v-model:tendered-amount="tenderedAmount"
+                    :payment-summary="paymentSummary"
+                    :tax-percent="taxPercent"
+                    :apply-vat="applyVat"
+                    v-model:card-details="cardDetails"
+                    v-model:mfs-details="mfsDetails"
+                    v-model:cash-reference="cashReference"
+                    :split-lines="splitLines"
+                    :checkout-error="checkoutError"
+                    @select-mode="selectPaymentMode"
+                    @add-split-line="addSplitLine"
+                    @remove-split-line="removeSplitLine"
+                    @update-split-line="updateSplitLine"
+                    @fill-split-remaining="fillSplitRemaining"
+                    @dismiss-error="checkoutError = ''"
+                />
             </div>
         </div>
+
+        <!-- PHASE 4: Dark Navy Bottom Action Bar -->
+        <PosActionBar
+            v-model:notes="notes"
+            v-model:apply-vat="applyVat"
+            v-model:auto-print="autoPrint"
+            :cart-count="cart.length"
+            :is-processing-sale="isProcessingSale"
+            :is-success-modal-open="isSuccessModalOpen"
+            @hold-sale="parkCurrentCart"
+            @new-sale="dispatchShortcut('NEW')"
+            @save-sale="completeSale"
+        />
 
         <!-- ===================================== -->
         <!-- MODAL: VARIANT SELECTOR MODAL         -->
@@ -1465,40 +1793,52 @@ onUnmounted(() => {
         <!-- MODAL: PARKED / HELD CARTS MODAL      -->
         <!-- ===================================== -->
         <Modal :show="isParkedModalOpen" @close="isParkedModalOpen = false" max-width="lg">
-            <div class="p-4 sm:p-6 bg-white text-slate-900 rounded-2xl border border-slate-200 shadow-xl">
-                <div class="flex items-center justify-between pb-3 border-b border-slate-100">
+            <div class="overflow-hidden bg-white text-slate-900 rounded-2xl border border-slate-200 shadow-xl">
+                <div class="px-5 py-4 bg-slate-900 text-white flex items-center justify-between border-b border-slate-800">
                     <div>
-                        <h3 class="text-base font-bold text-slate-900">Parked / Held Customer Carts</h3>
-                        <p class="text-xs text-slate-500 mt-0.5">Resume a previously paused counter transaction</p>
+                        <div class="flex items-center gap-2">
+                            <h3 class="text-base font-bold text-white">Held / Parked Invoices</h3>
+                            <kbd class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-bold text-amber-300">F6</kbd>
+                        </div>
+                        <p class="text-xs text-slate-300 mt-0.5">Resume a paused ticket (prices &amp; stock re-validated against live catalog)</p>
                     </div>
-                    <button @click="isParkedModalOpen = false" class="text-slate-400 hover:text-slate-600 text-xl leading-none">&times;</button>
+                    <button
+                        type="button"
+                        @click="isParkedModalOpen = false"
+                        class="text-slate-300 hover:text-white text-xl leading-none cursor-pointer"
+                    >
+                        &times;
+                    </button>
                 </div>
 
-                <div class="mt-4 space-y-2 max-h-80 overflow-y-auto custom-scrollbar">
+                <div class="p-4 sm:p-5 space-y-2 max-h-80 overflow-y-auto custom-scrollbar">
                     <div
                         v-for="p in parkedCarts"
                         :key="p.id"
-                        class="p-3 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between gap-3 text-xs"
+                        class="p-3 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between gap-3 text-xs hover:border-blue-300 transition"
                     >
-                        <div>
-                            <div class="font-bold text-slate-900">{{ p.customer_name }}</div>
-                            <div class="text-[10px] text-slate-500 mt-0.5">
-                                Held at {{ p.date }} • {{ p.items.length }} items
+                        <div class="min-w-0">
+                            <div class="font-bold text-slate-900 truncate">{{ p.customer_name || 'Walk-in Customer' }}</div>
+                            <div class="text-[10px] text-slate-500 mt-0.5 font-mono">
+                                Held at {{ p.date || '--:--' }} &bull; {{ p.item_count ?? p.items.length }} items &bull; {{ p.total_quantity ?? p.items.reduce((s, i) => s + Number(i.quantity || 0), 0) }} qty
                             </div>
                         </div>
-                        <div class="flex items-center gap-2">
-                            <div class="font-bold text-emerald-600 mr-2 font-mono">
+                        <div class="flex items-center gap-2 shrink-0">
+                            <div class="font-extrabold text-emerald-600 mr-1 font-mono tabular-nums">
                                 <CurrencyDisplay :amount="p.total" />
                             </div>
                             <button
+                                type="button"
                                 @click="restoreParkedCart(p)"
-                                class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs transition cursor-pointer"
+                                class="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs transition cursor-pointer"
                             >
                                 Resume
                             </button>
                             <button
+                                type="button"
                                 @click="deleteParkedCart(p.id)"
                                 class="px-2 py-1.5 rounded-lg bg-slate-200 hover:bg-rose-100 hover:text-rose-600 text-slate-600 font-bold transition cursor-pointer"
+                                title="Delete held ticket"
                             >
                                 &times;
                             </button>
@@ -1506,7 +1846,7 @@ onUnmounted(() => {
                     </div>
 
                     <div v-if="parkedCarts.length === 0" class="py-8 text-center text-slate-400 text-xs">
-                        No carts currently held.
+                        No held tickets saved for this cashier workspace.
                     </div>
                 </div>
             </div>
@@ -1583,37 +1923,103 @@ onUnmounted(() => {
         <!-- ===================================== -->
         <Modal :show="isSuccessModalOpen" @close="startNewSale" max-width="md">
             <div class="p-4 sm:p-6 bg-white text-slate-900 rounded-2xl border border-slate-200 text-center shadow-2xl">
-                <!-- Checkmark Icon -->
-                <div class="w-14 h-14 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto mb-3 shadow-md shadow-emerald-500/20">
+                <!-- Status Icon -->
+                <div
+                    class="w-14 h-14 rounded-full flex items-center justify-center mx-auto mb-3 shadow-md"
+                    :class="lastCompletedOrder?.is_partial ? 'bg-amber-100 text-amber-600 shadow-amber-500/20' : 'bg-emerald-100 text-emerald-600 shadow-emerald-500/20'"
+                >
                     <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7" />
                     </svg>
                 </div>
 
-                <h3 class="text-lg font-black text-slate-900">Payment Received!</h3>
-                <p class="text-xs text-slate-500 mt-1 font-mono">Invoice #{{ lastCompletedOrder?.order_number }}</p>
+                <h3 class="text-lg font-black text-slate-900">
+                    {{ lastCompletedOrder?.status_heading || 'Payment Received!' }}
+                </h3>
+                <div class="flex items-center justify-center gap-2 mt-1 flex-wrap">
+                    <p class="text-xs text-slate-500 font-mono">Invoice #{{ lastCompletedOrder?.order_number }}</p>
+                    <span
+                        v-if="lastCompletedOrder?.payment_badge"
+                        class="px-2 py-0.5 rounded-full bg-slate-900 text-teal-300 text-[10px] font-bold"
+                    >
+                        {{ lastCompletedOrder.payment_badge }}
+                    </span>
+                    <span
+                        v-if="lastCompletedOrder?.is_partial"
+                        class="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-bold"
+                    >
+                        Partial Payment
+                    </span>
+                </div>
 
                 <!-- Amount Breakdown Card -->
-                <div class="my-5 p-3.5 sm:p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-2">
+                <div class="my-5 p-3.5 sm:p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-2 text-left">
                     <div class="flex justify-between text-slate-500">
                         <span>Total Bill:</span>
-                        <span class="font-bold text-slate-900 font-mono"><CurrencyDisplay :amount="lastCompletedOrder?.total_amount || 0" /></span>
+                        <span class="font-bold text-slate-900 font-mono tabular-nums"><CurrencyDisplay :amount="lastCompletedOrder?.total_amount || 0" /></span>
                     </div>
-                    <div class="flex justify-between text-slate-500">
-                        <span>Cash Tendered:</span>
-                        <span class="font-bold text-slate-900 font-mono"><CurrencyDisplay :amount="lastCompletedOrder?.tendered || 0" /></span>
+
+                    <!-- Multi-Tender Breakdown -->
+                    <template v-if="lastCompletedOrder?.payment_mode === 'multi' && lastCompletedOrder?.breakdown_lines?.length > 0">
+                        <div class="pt-1.5 border-t border-slate-200/80 space-y-1.5">
+                            <div class="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                                Payment Breakdown
+                            </div>
+                            <div
+                                v-for="(leg, legIdx) in lastCompletedOrder.breakdown_lines"
+                                :key="legIdx"
+                                class="flex items-start justify-between gap-2 pl-2 border-l-2 border-blue-400"
+                            >
+                                <div class="min-w-0">
+                                    <div class="font-semibold text-slate-800">
+                                        {{ leg.method_label }}
+                                        <span v-if="leg.account_name" class="text-[10px] text-slate-500 font-normal">({{ leg.account_name }})</span>
+                                    </div>
+                                    <div v-if="leg.reference" class="text-[10px] font-mono text-slate-500 truncate">
+                                        Ref: {{ leg.reference }}
+                                    </div>
+                                </div>
+                                <span class="font-bold text-slate-900 font-mono tabular-nums shrink-0">
+                                    <CurrencyDisplay :amount="leg.amount" />
+                                </span>
+                            </div>
+                        </div>
+
+                        <div v-if="(lastCompletedOrder?.tendered || 0) > (lastCompletedOrder?.paid_amount || 0)" class="flex justify-between text-slate-500 pt-1 border-t border-slate-200/70">
+                            <span>Total Tendered:</span>
+                            <span class="font-bold text-slate-900 font-mono tabular-nums"><CurrencyDisplay :amount="lastCompletedOrder?.tendered || 0" /></span>
+                        </div>
+                    </template>
+
+                    <!-- Single-Tender Payment Label & Optional Safe Reference -->
+                    <template v-else>
+                        <div class="flex justify-between text-slate-500">
+                            <span>{{ lastCompletedOrder?.tender_label || 'Payment Amount' }}:</span>
+                            <span class="font-bold text-slate-900 font-mono tabular-nums"><CurrencyDisplay :amount="lastCompletedOrder?.tendered || 0" /></span>
+                        </div>
+                        <div v-if="lastCompletedOrder?.payment_reference" class="flex justify-between gap-2 text-slate-500">
+                            <span>Reference:</span>
+                            <span class="font-mono text-[11px] font-semibold text-slate-700 truncate">{{ lastCompletedOrder.payment_reference }}</span>
+                        </div>
+                    </template>
+
+                    <div class="flex justify-between text-slate-600 pt-1 border-t border-slate-200/70">
+                        <span class="font-semibold">Paid Amount:</span>
+                        <span
+                            class="font-bold font-mono tabular-nums"
+                            :class="lastCompletedOrder?.is_partial ? 'text-amber-600' : 'text-emerald-600'"
+                        >
+                            <CurrencyDisplay :amount="lastCompletedOrder?.paid_amount || 0" />
+                        </span>
                     </div>
-                    <div class="flex justify-between text-slate-500">
-                        <span>Paid Amount:</span>
-                        <span class="font-bold text-emerald-600 font-mono"><CurrencyDisplay :amount="lastCompletedOrder?.paid_amount || 0" /></span>
-                    </div>
+
                     <div v-if="(lastCompletedOrder?.change || 0) > 0" class="flex justify-between text-emerald-600 pt-2 border-t border-slate-200 font-bold text-sm">
                         <span>Return Change:</span>
-                        <span class="font-mono"><CurrencyDisplay :amount="lastCompletedOrder?.change || 0" /></span>
+                        <span class="font-mono tabular-nums"><CurrencyDisplay :amount="lastCompletedOrder?.change || 0" /></span>
                     </div>
                     <div v-if="(lastCompletedOrder?.due || 0) > 0" class="flex justify-between text-rose-600 pt-2 border-t border-slate-200 font-bold text-sm">
                         <span>Due Remaining:</span>
-                        <span class="font-mono"><CurrencyDisplay :amount="lastCompletedOrder?.due || 0" /></span>
+                        <span class="font-mono tabular-nums"><CurrencyDisplay :amount="lastCompletedOrder?.due || 0" /></span>
                     </div>
                 </div>
 
@@ -1670,14 +2076,29 @@ onUnmounted(() => {
             title="Clear POS Cart"
             variant="warning"
             icon="warning"
-            :item-name="`${cart.length} item(s) in cart`"
+            :item-name="`${cart.length} item(s) / ${totalQuantity} qty in cart`"
             message="Are you sure you want to remove all items from the current active register cart? This cannot be undone."
             confirm-text="Clear Cart"
             @confirm="executeClearCart"
             @close="showClearCartModal = false"
         />
 
-        <!-- Camera Barcode Scanner Modal (F3) -->
+        <!-- Product Catalog Modal (F3) -->
+        <PosCatalogModal
+            :open="isCatalogModalOpen"
+            @update:open="isCatalogModalOpen = $event"
+            :products="products"
+            :categories="categories"
+            :brands="brands"
+            :initial-query="searchQuery"
+            :active-warehouse-name="activeWarehouseName"
+            :is-loading="isCatalogLoading"
+            :error-message="catalogError"
+            @select-product="handleProductClick"
+            @refresh-catalog="refreshCatalog"
+        />
+
+        <!-- Camera Barcode Scanner Modal (Shift+F3) -->
         <BarcodeCameraModal
             v-model:open="isCameraModalOpen"
             @scan="handleBarcodeScanned"

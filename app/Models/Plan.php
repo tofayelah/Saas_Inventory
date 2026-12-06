@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Plan extends Model
@@ -55,6 +56,24 @@ class Plan extends Model
     public function payments(): HasMany
     {
         return $this->hasMany(SubscriptionPayment::class);
+    }
+
+    /**
+     * Get the plan module assignments for this plan.
+     */
+    public function planModules(): HasMany
+    {
+        return $this->hasMany(PlanModule::class);
+    }
+
+    /**
+     * Get the modules assigned to this plan.
+     */
+    public function modules(): BelongsToMany
+    {
+        return $this->belongsToMany(Module::class, 'plan_modules')
+            ->withPivot(['is_enabled', 'limits_json'])
+            ->withTimestamps();
     }
 
     public function isUnlimitedProducts(): bool

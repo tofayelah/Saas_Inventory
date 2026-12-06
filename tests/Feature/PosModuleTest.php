@@ -4,14 +4,21 @@ namespace Tests\Feature;
 
 use App\Models\Customer;
 use App\Models\FinancialAccount;
+use App\Models\Module;
+use App\Models\Plan;
+use App\Models\PlanModule;
 use App\Models\Product;
 use App\Models\ProductCategory;
 use App\Models\SalesOrder;
 use App\Models\StockLevel;
 use App\Models\Team;
+use App\Models\TenantSubscription;
 use App\Models\User;
 use App\Models\Warehouse;
+use Database\Seeders\ModuleRegistrySeeder;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
 use Inertia\Testing\AssertableInertia;
 use Tests\TestCase;
 
@@ -31,10 +38,11 @@ class PosModuleTest extends TestCase
     {
         parent::setUp();
 
-        $this->user = User::factory()->withPersonalTeam()->create();
-        $this->team = $this->user->currentTeam;
-        $this->user->current_team_id = $this->team->id;
-        $this->user->save();
+        Cache::flush();
+        $this->seed(ModuleRegistrySeeder::class);
+
+        [$this->user, $this->team] = $this->provisionAuthorizedTenantOwner(['pos', 'inventory']);
+
         $this->actingAs($this->user);
 
         $this->warehouse = Warehouse::create([
@@ -293,6 +301,145 @@ class PosModuleTest extends TestCase
 
         $stockP2 = StockLevel::where('warehouse_id', $warehouse2->id)->where('product_id', $product2->id)->first();
         $this->assertEquals(7.0, (float) $stockP2->quantity); // 10 - 3 = 7
+    }
+
+    public function test_unauthorized_user_without_manage_orders_permission_is_denied_pos_access(): void
+    {
+        $viewer = User::factory()->create();
+        $this->team->users()->attach($viewer, ['role' => 'viewer']);
+        $viewer->forceFill(['current_team_id' => $this->team->id])->save();
+        setPermissionsTeamId($this->team->id);
+        $viewer->assignRole('viewer');
+
+        $this->actingAs($viewer)->get(route('pos.index'))->assertStatus(403);
+        $this->actingAs($viewer)->postJson(route('pos.customer.store'), [
+            'phone' => '01811223344',
+        ])->assertStatus(403);
+        $this->actingAs($viewer)->postJson(route('pos.store'), [
+            'warehouse_id' => $this->warehouse->id,
+            'items' => [['product_id' => $this->product->id, 'quantity' => 1, 'unit_price' => 1800.00]],
+            'subtotal' => 1800.00,
+            'total_amount' => 1800.00,
+            'paid_amount' => 1800.00,
+        ])->assertStatus(403);
+    }
+
+    public function test_user_on_team_without_pos_module_entitlement_is_denied_access(): void
+    {
+        // Grant only inventory module (no pos entitlement)
+        [$unentitledOwner] = $this->provisionAuthorizedTenantOwner(['inventory']);
+
+        $this->actingAs($unentitledOwner)->get(route('pos.index'))->assertStatus(403);
+        $this->actingAs($unentitledOwner)->postJson(route('pos.customer.store'), [
+            'phone' => '01822334455',
+        ])->assertStatus(403);
+        $this->actingAs($unentitledOwner)->postJson(route('pos.store'), [
+            'items' => [['product_id' => $this->product->id, 'quantity' => 1, 'unit_price' => 1800.00]],
+            'subtotal' => 1800.00,
+            'total_amount' => 1800.00,
+            'paid_amount' => 1800.00,
+        ])->assertStatus(403);
+    }
+
+    public function test_cross_tenant_pos_resources_are_isolated(): void
+    {
+        [$otherOwner] = $this->provisionAuthorizedTenantOwner(['pos', 'inventory']);
+
+        // Second tenant cannot see first tenant's warehouses or products in POS index
+        $this->actingAs($otherOwner)->get(route('pos.index'))
+            ->assertStatus(200)
+            ->assertInertia(fn (AssertableInertia $page) => $page
+                ->component('POS/Index')
+                ->has('warehouses', 0)
+                ->has('products', 0)
+            );
+
+        // Second tenant cannot check out using first tenant's warehouse/product/cash account
+        $response = $this->actingAs($otherOwner)->postJson(route('pos.store'), [
+            'warehouse_id' => $this->warehouse->id,
+            'customer_id' => $this->customer->id,
+            'items' => [['product_id' => $this->product->id, 'quantity' => 1, 'unit_price' => 1800.00]],
+            'subtotal' => 1800.00,
+            'total_amount' => 1800.00,
+            'paid_amount' => 1800.00,
+            'financial_account_id' => $this->cashAccount->id,
+        ]);
+
+        $this->assertTrue(in_array($response->getStatusCode(), [403, 404, 422], true));
+
+        // First tenant stock and cash remain completely untouched (inspect with withoutGlobalScopes since active request context was $otherOwner)
+        $this->assertEquals(
+            25.0,
+            (float) StockLevel::withoutGlobalScopes()
+                ->where('team_id', $this->team->id)
+                ->where('warehouse_id', $this->warehouse->id)
+                ->where('product_id', $this->product->id)
+                ->value('quantity')
+        );
+        $this->assertEquals(
+            5000.00,
+            (float) FinancialAccount::withoutGlobalScopes()->findOrFail($this->cashAccount->id)->current_balance
+        );
+    }
+
+    /**
+     * Create a user with personal active team, RBAC owner role, and explicit module plan entitlement.
+     *
+     * @param  array<int, string>  $moduleCodes
+     * @return array{0: User, 1: Team}
+     */
+    private function provisionAuthorizedTenantOwner(array $moduleCodes): array
+    {
+        $owner = User::factory()->withPersonalTeam()->create();
+        $team = $owner->currentTeam;
+        $team->forceFill(['status' => 'active'])->save();
+        $owner->forceFill(['current_team_id' => $team->id])->save();
+
+        RolesAndPermissionsSeeder::seedRolesForTeam($team->id);
+        setPermissionsTeamId($team->id);
+        $owner->assignRole('owner');
+
+        $this->grantPosModulesToTeam($team, $moduleCodes);
+
+        return [$owner, $team];
+    }
+
+    /**
+     * Provision an explicit test plan subscription granting only the requested module codes.
+     *
+     * @param  array<int, string>  $moduleCodes
+     */
+    private function grantPosModulesToTeam(Team $team, array $moduleCodes): void
+    {
+        $plan = Plan::create([
+            'name' => 'POS Test Plan',
+            'slug' => 'pos-test-' . uniqid(),
+            'description' => 'Isolated POS test plan fixture',
+            'price_bdt' => 2499,
+            'annual_price_bdt' => 24990,
+            'max_products' => 500,
+            'max_warehouses' => 5,
+            'max_users' => 10,
+            'is_active' => true,
+        ]);
+
+        foreach ($moduleCodes as $code) {
+            $module = Module::where('code', $code)->firstOrFail();
+            PlanModule::create([
+                'plan_id' => $plan->id,
+                'module_id' => $module->id,
+                'is_enabled' => true,
+            ]);
+        }
+
+        TenantSubscription::create([
+            'team_id' => $team->id,
+            'plan_id' => $plan->id,
+            'status' => 'active',
+            'billing_cycle' => 'monthly',
+            'starts_at' => now()->subDay(),
+            'ends_at' => now()->addMonth(),
+        ]);
     }
 }
 

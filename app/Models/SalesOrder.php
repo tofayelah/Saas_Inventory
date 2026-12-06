@@ -19,6 +19,8 @@ class SalesOrder extends Model implements \App\Contracts\TenantAware
         'team_id',
         'customer_id',
         'warehouse_id',
+        'pos_shift_id',
+        'tax_rule_id',
         'order_number',
         'status',
         'payment_status',
@@ -73,6 +75,21 @@ class SalesOrder extends Model implements \App\Contracts\TenantAware
     public function serials(): HasMany
     {
         return $this->hasMany(ProductSerial::class);
+    }
+
+    public function payments(): HasMany
+    {
+        return $this->hasMany(SalesOrderPayment::class);
+    }
+
+    public function posShift(): BelongsTo
+    {
+        return $this->belongsTo(PosShift::class, 'pos_shift_id');
+    }
+
+    public function taxRule(): BelongsTo
+    {
+        return $this->belongsTo(TaxRule::class, 'tax_rule_id');
     }
 
     /**

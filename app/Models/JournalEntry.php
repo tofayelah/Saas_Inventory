@@ -19,8 +19,13 @@ class JournalEntry extends Model implements \App\Contracts\TenantAware
         'entry_date',
         'reference_type',
         'reference_id',
+        'posting_event',
         'narration',
         'is_posted',
+        'reversed_entry_id',
+        'reversal_reason',
+        'party_type',
+        'party_id',
         'created_by',
     ];
 
@@ -47,6 +52,16 @@ class JournalEntry extends Model implements \App\Contracts\TenantAware
     public function creator(): BelongsTo
     {
         return $this->belongsTo(User::class, 'created_by');
+    }
+
+    public function reversedEntry(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'reversed_entry_id');
+    }
+
+    public function reversalEntries(): HasMany
+    {
+        return $this->hasMany(self::class, 'reversed_entry_id');
     }
 
     public function getTotalDebitAttribute(): float

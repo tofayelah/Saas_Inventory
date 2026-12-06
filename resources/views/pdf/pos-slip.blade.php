@@ -277,47 +277,7 @@
     <div class="sw-line-double"></div>
 
     <!-- Payment Status Summary -->
-    <table class="sw-tot-table">
-        <tr>
-            <td class="text-left">Payment Status:</td>
-            <td class="text-right font-bold">
-                @if($order->payment_status === 'paid')
-                    <span style="color: #15803d;">PAID</span>
-                @elseif($order->payment_status === 'partial')
-                    <span style="color: #b45309;">PARTIALLY PAID</span>
-                @else
-                    <span style="color: #dc2626;">DUE / UNPAID</span>
-                @endif
-            </td>
-        </tr>
-        @php
-            $tendered = $order->tendered_amount !== null ? (float)$order->tendered_amount : (float)$order->paid_amount;
-            $change = $order->change_amount !== null ? (float)$order->change_amount : max(0, $tendered - (float)$order->paid_amount);
-            $due = max(0, (float)$order->total_amount - (float)$order->paid_amount);
-        @endphp
-        @if($tendered > 0)
-        <tr>
-            <td class="text-left">Cash Tendered:</td>
-            <td class="text-right font-bold">{{ $team->currency_symbol ?? '৳' }}{{ number_format($tendered, 2) }}</td>
-        </tr>
-        @endif
-        <tr>
-            <td class="text-left">Paid Amount:</td>
-            <td class="text-right font-bold">{{ $team->currency_symbol ?? '৳' }}{{ number_format($order->paid_amount, 2) }}</td>
-        </tr>
-        @if($change > 0)
-        <tr style="color: #15803d;">
-            <td class="text-left font-bold">Change / Return:</td>
-            <td class="text-right font-bold">{{ $team->currency_symbol ?? '৳' }}{{ number_format($change, 2) }}</td>
-        </tr>
-        @endif
-        @if($due > 0)
-        <tr style="color: #dc2626;">
-            <td class="text-left font-bold">Due Remaining:</td>
-            <td class="text-right font-bold">{{ $team->currency_symbol ?? '৳' }}{{ number_format($due, 2) }}</td>
-        </tr>
-        @endif
-    </table>
+    @include('pdf.partials.pos-payment-summary', ['order' => $order, 'team' => $team])
 
     <div class="sw-line-dashed"></div>
 

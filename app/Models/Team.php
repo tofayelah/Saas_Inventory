@@ -4,6 +4,9 @@ namespace App\Models;
 
 use Database\Factories\TeamFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Support\Facades\Storage;
 use Laravel\Jetstream\Events\TeamCreated;
 use Laravel\Jetstream\Events\TeamDeleted;
@@ -205,6 +208,30 @@ class Team extends JetstreamTeam
             ->withPivot(['role', 'warehouse_id'])
             ->withTimestamps()
             ->as('membership');
+    }
+
+    public function moduleOverrides(): HasMany
+    {
+        return $this->hasMany(TenantModuleOverride::class);
+    }
+
+    public function overrideModules(): BelongsToMany
+    {
+        return $this->belongsToMany(Module::class, 'tenant_module_overrides')
+            ->withPivot(['is_enabled', 'source', 'reason', 'expires_at', 'assigned_by'])
+            ->withTimestamps();
+    }
+
+    public function planModules(): HasManyThrough
+    {
+        return $this->hasManyThrough(
+            PlanModule::class,
+            TenantSubscription::class,
+            'team_id',
+            'plan_id',
+            'id',
+            'plan_id'
+        );
     }
 
     /**

@@ -615,7 +615,7 @@
                     <span class="inv-order-badge" id="invNumber">#{{ $order->order_number }}</span>
                     @if($order->payment_status === 'paid')
                         <span class="inv-paid-seal"><i class="fas fa-check-circle"></i> PAID</span>
-                    @elseif($order->payment_status === 'partially_paid')
+                    @elseif(in_array($order->payment_status, ['partially_paid', 'partial'], true))
                         <span class="inv-paid-seal" style="background:#FEF3C7;color:#92400E;border-color:#FDE68A;">PARTIAL</span>
                     @else
                         <span class="inv-paid-seal" style="background:#FEE2E2;color:#991B1B;border-color:#FECACA;">UNPAID</span>
@@ -701,12 +701,33 @@
                     <div class="tot-line-total"><span>Grand Total:</span><b>{{ $team->currency_symbol ?? '৳' }}{{ number_format($order->total_amount, 2) }}</b></div>
                     <div class="tot-payment-summary">
                         @php
+                            $payments = $order->relationLoaded('payments') ? $order->payments : collect();
                             $tendered = $order->tendered_amount !== null ? (float)$order->tendered_amount : (float)$order->paid_amount;
                             $change = $order->change_amount !== null ? (float)$order->change_amount : max(0, $tendered - (float)$order->paid_amount);
                             $due = max(0, (float)$order->total_amount - (float)$order->paid_amount);
+                            $formatPayLabel = static function (?string $method): string {
+                                return match (strtolower(trim((string) $method))) {
+                                    'cash' => 'Cash',
+                                    'bank', 'card' => 'Card / Bank',
+                                    'mfs', 'mobile_banking', 'bkash', 'nagad', 'rocket' => 'MFS',
+                                    '' => 'Payment',
+                                    default => strtoupper(str_replace('_', ' ', (string) $method)),
+                                };
+                            };
+                            $singleCashOnly = $payments->count() === 1 && strtolower(trim((string) ($payments->first()->payment_method ?? ''))) === 'cash';
                         @endphp
-                        @if($tendered > 0)
-                            <div class="tot-sub-row"><span>Cash Tendered:</span><b>{{ $team->currency_symbol ?? '৳' }}{{ number_format($tendered, 2) }}</b></div>
+                        @if($payments->isNotEmpty())
+                            @foreach($payments as $leg)
+                                <div class="tot-sub-row">
+                                    <span>{{ $formatPayLabel($leg->payment_method) }}@if(!empty($leg->reference)) ({{ $leg->reference }})@endif:</span>
+                                    <b>{{ $team->currency_symbol ?? '৳' }}{{ number_format((float) $leg->amount, 2) }}</b>
+                                </div>
+                            @endforeach
+                            @if($tendered > 0 && ($singleCashOnly || $payments->count() > 1 || $change > 0))
+                                <div class="tot-sub-row"><span>{{ $singleCashOnly ? 'Cash Tendered:' : 'Total Tendered:' }}</span><b>{{ $team->currency_symbol ?? '৳' }}{{ number_format($tendered, 2) }}</b></div>
+                            @endif
+                        @elseif($tendered > 0)
+                            <div class="tot-sub-row"><span>Tendered Amount:</span><b>{{ $team->currency_symbol ?? '৳' }}{{ number_format($tendered, 2) }}</b></div>
                         @endif
                         <div class="tot-sub-row"><span>Paid Amount:</span><b>{{ $team->currency_symbol ?? '৳' }}{{ number_format($order->paid_amount, 2) }}</b></div>
                         @if($change > 0)
@@ -744,12 +765,27 @@
 (function() {
     'use strict';
 
+    @php
+        $jsPayments = ($order->relationLoaded('payments') ? $order->payments : collect())->map(function ($p) use ($formatPayLabel) {
+            return [
+                'method' => strtolower(trim((string) $p->payment_method)),
+                'label' => $formatPayLabel($p->payment_method),
+                'amount' => (float) $p->amount,
+                'reference' => $p->reference,
+            ];
+        })->values();
+        $jsPayLabel = $jsPayments->isNotEmpty()
+            ? $jsPayments->pluck('label')->unique()->implode(' + ')
+            : str_replace('_', ' ', ucfirst((string) $order->payment_status));
+    @endphp
     var inv = {
         order: '#{{ $order->order_number }}',
         date: '{{ $order->created_at->format("d M, Y h:i A") }}',
         customer: '{{ addslashes($order->customer->name ?? "Walk-in Customer") }}',
         customerPhone: '{{ addslashes($order->customer->phone ?? "") }}',
-        pay: '{{ ucfirst($order->payment_status === "paid" ? "Cash / Counter" : $order->payment_status) }}',
+        pay: '{{ addslashes($jsPayLabel) }}',
+        singleCashOnly: {{ $singleCashOnly ? 'true' : 'false' }},
+        payments: @json($jsPayments),
         sub: {{ (float) $order->subtotal }},
         disc: {{ (float) $order->discount_amount }},
         tax: {{ (float) $order->tax_amount }},
@@ -798,6 +834,15 @@
         var taxRow = d.tax > 0 ? '<div class="sw-tot-row"><span>VAT / Tax:</span><b>' + money(d.tax) + '</b></div>' : '';
         var shipRow = d.ship > 0 ? '<div class="sw-tot-row"><span>Shipping:</span><b>' + money(d.ship) + '</b></div>' : '';
 
+        var payBreakdownHtml = (d.payments || []).map(function(leg) {
+            var refTxt = leg.reference ? ' (' + esc(leg.reference) + ')' : '';
+            return '<div class="sw-tot-row"><span>' + esc(leg.label) + refTxt + ':</span><b>' + money(leg.amount) + '</b></div>';
+        }).join('');
+        var tenderedLabel = (d.payments && d.payments.length > 0)
+            ? (d.singleCashOnly ? 'Cash Tendered:' : 'Total Tendered:')
+            : 'Tendered Amount:';
+        var showTenderedRow = d.tendered > 0 && (!d.payments || d.payments.length === 0 || d.singleCashOnly || d.payments.length > 1 || d.change > 0);
+
         return '<div class="sw-hd">' +
             '<div class="sw-hd-brand">{{ addslashes($team->displayName()) }}</div>' +
             '<div class="sw-hd-tag">Point of Sale &middot; Retail &amp; Wholesale</div>' +
@@ -825,7 +870,8 @@
         '<div class="sw-line-double"></div>' +
         '<div class="sw-tot-row"><span>Payment:</span><b>' + esc(d.pay) + '</b></div>' +
         '<div class="sw-tot-row"><span>Status:</span><b style="color:' + (d.due > 0 ? '#DC2626' : '#15803D') + ';">' + (d.due > 0 ? (d.paid > 0 ? 'PARTIALLY PAID' : 'DUE / UNPAID') : 'PAID') + '</b></div>' +
-        (d.tendered > 0 ? '<div class="sw-tot-row"><span>Cash Tendered:</span><b>' + money(d.tendered) + '</b></div>' : '') +
+        payBreakdownHtml +
+        (showTenderedRow ? '<div class="sw-tot-row"><span>' + tenderedLabel + '</span><b>' + money(d.tendered) + '</b></div>' : '') +
         '<div class="sw-tot-row"><span>Paid Amount:</span><b>' + money(d.paid) + '</b></div>' +
         (d.change > 0 ? '<div class="sw-tot-row" style="color:#15803D;"><span>Change / Return:</span><b>' + money(d.change) + '</b></div>' : '') +
         (d.due > 0 ? '<div class="sw-tot-row" style="color:#DC2626;"><span>Due Remaining:</span><b>' + money(d.due) + '</b></div>' : '') +

@@ -16,7 +16,7 @@ class PdfDocumentController extends Controller
     public function salesInvoice(SalesOrder $order)
     {
         $user = Auth::user();
-        $order->load(['customer', 'warehouse', 'items.product', 'team']);
+        $order->load(['customer', 'warehouse', 'items.product', 'team', 'payments']);
 
         if (!$user->isSuperAdmin() && (!$order->team || !$user->belongsToTeam($order->team) || $order->team_id !== $user->current_team_id)) {
             abort(403, 'Unauthorized access to tenant document.');
@@ -51,7 +51,7 @@ class PdfDocumentController extends Controller
     public function salesPackingSlip(SalesOrder $order)
     {
         $user = Auth::user();
-        $order->load(['customer', 'warehouse', 'items.product', 'team']);
+        $order->load(['customer', 'warehouse', 'items.product', 'team', 'payments']);
 
         if (!$user->isSuperAdmin() && (!$order->team || !$user->belongsToTeam($order->team) || $order->team_id !== $user->current_team_id)) {
             abort(403, 'Unauthorized access to tenant document.');
@@ -113,7 +113,7 @@ class PdfDocumentController extends Controller
     public function posSlip(Request $request, SalesOrder $order)
     {
         $user = Auth::user();
-        $order->load(['customer', 'warehouse', 'items.product', 'team']);
+        $order->load(['customer', 'warehouse', 'items.product', 'team', 'payments']);
 
         if (!$user->isSuperAdmin() && (!$order->team || !$user->belongsToTeam($order->team) || $order->team_id !== $user->current_team_id)) {
             abort(403, 'Unauthorized access to tenant document.');
@@ -127,7 +127,8 @@ class PdfDocumentController extends Controller
         }
 
         $itemCount = $order->items->count();
-        $slipHeight = max(160, 115 + ($itemCount * 13) + (!empty($order->notes) ? 15 : 0));
+        $paymentCount = $order->payments->count();
+        $slipHeight = max(160, 115 + ($itemCount * 13) + ($paymentCount * 6) + (!empty($order->notes) ? 15 : 0));
 
         $pdf = PDF::loadView('pdf.pos-slip', [
             'order' => $order,
@@ -161,7 +162,7 @@ class PdfDocumentController extends Controller
     public function moneyReceipt(SalesOrder $order)
     {
         $user = Auth::user();
-        $order->load(['customer', 'warehouse', 'items.product', 'team']);
+        $order->load(['customer', 'warehouse', 'items.product', 'team', 'payments']);
 
         if (!$user->isSuperAdmin() && (!$order->team || !$user->belongsToTeam($order->team) || $order->team_id !== $user->current_team_id)) {
             abort(403, 'Unauthorized access to tenant document.');

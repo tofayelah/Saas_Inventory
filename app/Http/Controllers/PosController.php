@@ -2,16 +2,24 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\IdempotencyConflictException;
 use App\Exceptions\InsufficientStockException;
+use App\Exceptions\InvalidIdempotencyKeyException;
 use App\Exceptions\InvalidStockOperationException;
 use App\Models\Brand;
 use App\Models\Customer;
 use App\Models\FinancialAccount;
+use App\Models\JournalEntry;
+use App\Models\PosShift;
 use App\Models\Product;
 use App\Models\ProductCategory;
 use App\Models\SalesOrder;
+use App\Models\TaxRule;
 use App\Models\Warehouse;
 use App\Services\FinancialAccountService;
+use App\Services\FinancialIdempotencyService;
+use App\Services\IdempotentOperationResult;
+use App\Services\PosOperationsService;
 use App\Services\SalesOrderService;
 use App\Services\StockService;
 use Carbon\Carbon;
@@ -137,11 +145,14 @@ class PosController extends Controller
             ->orderBy('name')
             ->get(['id', 'name', 'phone', 'email', 'address']);
 
-        // Default or Persistent Walk-in Customer
+        // Default or Persistent Walk-in Customer (respect ?customer_id= prefill from CRM/Dues if owned by tenant)
         $walkInCustomer = Customer::firstOrCreate(
             ['team_id' => $teamId, 'phone' => '01000000000'],
             ['name' => 'Walk-in Customer', 'address' => 'Counter Sale', 'is_active' => true]
         );
+        $prefillCustomerId = $request->filled('customer_id')
+            ? Customer::where('team_id', $teamId)->where('is_active', true)->where('id', $request->integer('customer_id'))->value('id')
+            : null;
 
         // 6. Financial Accounts
         $financialAccounts = $accountService->getActiveAccountsForTeam($teamId);
@@ -187,7 +198,7 @@ class PosController extends Controller
             'brands' => $brands,
             'products' => $products,
             'customers' => $customers,
-            'defaultCustomerId' => $walkInCustomer->id,
+            'defaultCustomerId' => $prefillCustomerId ?: $walkInCustomer->id,
             'financialAccounts' => $financialAccounts,
             'recentOrders' => $recentOrders,
             'nextOrderNumber' => $nextOrderNumber,
@@ -197,12 +208,16 @@ class PosController extends Controller
     /**
      * Complete and record a real-time POS Sale.
      */
-    public function store(Request $request, SalesOrderService $salesService)
+    public function store(Request $request, SalesOrderService $salesService, FinancialIdempotencyService $idempotency)
     {
         $this->authorize('create', SalesOrder::class);
 
         $teamId = $this->resolveTeamId();
         $team = Auth::user()?->currentTeam;
+
+        if ($replay = $idempotency->precheck($request, 'pos.sale.store', $teamId)) {
+            return $replay;
+        }
 
         if ($team && ! app(\App\Services\SubscriptionService::class)->canAddSalesOrder($team)) {
             $message = 'You have reached the maximum sales/invoice limit for your subscription plan. Please upgrade your plan.';
@@ -233,11 +248,18 @@ class PosController extends Controller
             'tendered_amount' => 'nullable|numeric|min:0',
             'financial_account_id' => ['nullable', Rule::exists('financial_accounts', 'id')->where('team_id', $teamId)],
             'payment_reference' => 'nullable|string|max:100',
+            'pos_shift_id' => ['nullable', Rule::exists('pos_shifts', 'id')->where('team_id', $teamId)],
+            'tax_rule_id' => ['nullable', Rule::exists('tax_rules', 'id')->where('team_id', $teamId)],
+            'split_payments' => 'nullable|array',
+            'split_payments.*.financial_account_id' => ['nullable', Rule::exists('financial_accounts', 'id')->where('team_id', $teamId)],
+            'split_payments.*.payment_method' => 'required_with:split_payments|string|max:50',
+            'split_payments.*.amount' => 'required_with:split_payments|numeric|min:0.01',
+            'split_payments.*.reference' => 'nullable|string|max:100',
             'notes' => 'nullable|string|max:500',
         ]);
 
         try {
-            $order = DB::transaction(function () use ($validated, $teamId, $salesService) {
+            return $idempotency->execute($request, 'pos.sale.store', $teamId, Auth::id(), function () use ($validated, $teamId, $salesService) {
                 // 1. Resolve Customer
                 $customerId = $validated['customer_id'] ?? null;
                 if (!$customerId) {
@@ -277,9 +299,15 @@ class PosController extends Controller
                 $orderNumber = $prefix . $nextSeq;
 
                 $grandTotal = (float) $validated['total_amount'];
+                $splitPayments = $validated['split_payments'] ?? [];
                 $rawTendered = isset($validated['tendered_amount']) ? (float) $validated['tendered_amount'] : null;
 
-                if ($rawTendered !== null && $rawTendered > 0) {
+                if (!empty($splitPayments)) {
+                    $splitSum = round(array_sum(array_map(fn ($l) => (float) ($l['amount'] ?? 0), $splitPayments)), 2);
+                    $paidAmount = min($grandTotal, $splitSum);
+                    $tenderedAmount = $splitSum;
+                    $changeAmount = max(0, round($splitSum - $grandTotal, 2));
+                } elseif ($rawTendered !== null && $rawTendered > 0) {
                     $tenderedAmount = $rawTendered;
                     if ($tenderedAmount >= $grandTotal) {
                         $paidAmount = $grandTotal;
@@ -294,6 +322,10 @@ class PosController extends Controller
                     $tenderedAmount = $paidAmount;
                     $changeAmount = 0.00;
                 }
+
+                $activeShift = !empty($validated['pos_shift_id'])
+                    ? PosShift::where('team_id', $teamId)->where('status', 'open')->find((int) $validated['pos_shift_id'])
+                    : PosShift::where('team_id', $teamId)->where('user_id', Auth::id())->where('status', 'open')->first();
 
                 // 3. Resolve Fulfillment Warehouse
                 $warehouseId = $validated['warehouse_id'] ?? null;
@@ -364,6 +396,12 @@ class PosController extends Controller
 
                 // 4. Create Order (reserves stock)
                 $order = $salesService->createOrder($orderData, $itemsData);
+                if ($activeShift || !empty($validated['tax_rule_id'])) {
+                    $order->update([
+                        'pos_shift_id' => $activeShift?->id,
+                        'tax_rule_id' => $validated['tax_rule_id'] ?? null,
+                    ]);
+                }
 
                 // 5. Dispatch goods immediately (deducts warehouse inventory)
                 $salesService->dispatchOrder($order);
@@ -371,45 +409,56 @@ class PosController extends Controller
                 // 6. Complete Order
                 $salesService->completeOrder($order);
 
-                // 7. Deposit into Financial Account
-                if ($paidAmount > 0) {
-                    $accountId = $validated['financial_account_id'] ?? null;
-                    if (!$accountId) {
-                        $defaultAcc = FinancialAccount::where('team_id', $teamId)->where('is_active', true)->where('is_default', true)->first()
-                            ?? FinancialAccount::where('team_id', $teamId)->where('is_active', true)->first();
-                        $accountId = $defaultAcc?->id;
-                    }
+                // 7. Deposit into Financial Account(s) & record structured split payment receipts
+                $posOps = app(PosOperationsService::class);
+                $primaryAccModel = null;
+                $splitGlRows = null;
 
-                    if ($accountId) {
-                        $account = FinancialAccount::where('team_id', $teamId)->find($accountId);
-                        if ($account) {
-                            $account->deposit($paidAmount, [
-                                'reference_type' => SalesOrder::class,
-                                'reference_id' => $order->id,
-                                'reference_number' => $validated['payment_reference'] ?? $order->order_number,
-                                'description' => "POS counter collection for Sale #{$order->order_number}",
-                            ]);
-                        }
-                    }
+                if (!empty($splitPayments)) {
+                    $posOps->recordOrderPayments($teamId, $order, $splitPayments, $activeShift);
+                    $accIds = array_values(array_unique(array_filter(array_column($splitPayments, 'financial_account_id'))));
+                    $accModels = FinancialAccount::where('team_id', $teamId)->whereIn('id', $accIds)->get()->keyBy('id');
+                    $splitGlRows = array_map(fn ($sp) => [
+                        'amount' => (float) ($sp['amount'] ?? 0),
+                        'account' => isset($sp['financial_account_id']) ? $accModels->get($sp['financial_account_id']) : null,
+                    ], $splitPayments);
+                } elseif ($paidAmount > 0) {
+                    $accId = $validated['financial_account_id'] ?? null;
+                    $primaryAccModel = $accId ? FinancialAccount::where('team_id', $teamId)->find($accId) : null;
+                    $posOps->recordOrderPayments($teamId, $order, [[
+                        'financial_account_id' => $accId,
+                        'payment_method' => $primaryAccModel?->type ?? 'cash',
+                        'amount' => $paidAmount,
+                        'reference' => $validated['payment_reference'] ?? $order->order_number,
+                    ]], $activeShift);
                 }
 
-                return $order;
-            });
+                // 8. Post balanced GL sale entry idempotently
+                $je = app(\App\Services\AccountingPostingService::class)->postSalesOrderSale($order, $primaryAccModel, $splitGlRows);
 
-            return response()->json([
-                'success' => true,
-                'message' => "Sale {$order->order_number} completed successfully!",
-                'order_id' => $order->id,
-                'order_number' => $order->order_number,
-                'total_amount' => (float) $order->total_amount,
-                'paid_amount' => (float) $order->paid_amount,
-                'tendered_amount' => (float) ($order->tendered_amount ?? $tenderedAmount),
-                'change_amount' => (float) ($order->change_amount ?? $changeAmount),
-                'due_amount' => (float) $order->due_amount,
-                'pos_slip_url' => route('sales.pos', $order->id),
-                'invoice_url' => route('sales.invoice', $order->id),
-                'pos_invoice_page_url' => route('pos.invoice', $order->id),
-            ]);
+                return IdempotentOperationResult::json(
+                    [
+                        'success' => true,
+                        'message' => "Sale {$order->order_number} completed successfully!",
+                        'order_id' => $order->id,
+                        'order_number' => $order->order_number,
+                        'total_amount' => (float) $order->total_amount,
+                        'paid_amount' => (float) $order->paid_amount,
+                        'tendered_amount' => (float) ($order->tendered_amount ?? $tenderedAmount),
+                        'change_amount' => (float) ($order->change_amount ?? $changeAmount),
+                        'due_amount' => (float) $order->due_amount,
+                        'pos_slip_url' => route('sales.pos', $order->id),
+                        'invoice_url' => route('sales.invoice', $order->id),
+                        'pos_invoice_page_url' => route('pos.invoice', $order->id),
+                    ],
+                    200,
+                    SalesOrder::class,
+                    $order->id,
+                    $je?->id
+                );
+            });
+        } catch (IdempotencyConflictException | InvalidIdempotencyKeyException $e) {
+            throw $e;
         } catch (\Throwable $e) {
             Log::error('POS transaction failed: ' . $e->getMessage(), ['trace' => $e->getTraceAsString()]);
 
@@ -498,10 +547,10 @@ class PosController extends Controller
 
         if ($order) {
             abort_if($order->team_id !== $teamId && !Auth::user()->isSuperAdmin(), 403);
-            $order->load(['customer', 'warehouse', 'items.product.category', 'creator']);
+            $order->load(['customer', 'warehouse', 'items.product.category', 'creator', 'payments']);
         } else {
             $order = SalesOrder::where('team_id', $teamId)->latest('id')->first();
-            $order?->load(['customer', 'warehouse', 'items.product.category', 'creator']);
+            $order?->load(['customer', 'warehouse', 'items.product.category', 'creator', 'payments']);
         }
 
         abort_if(!$order, 404, 'No orders found.');

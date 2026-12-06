@@ -122,11 +122,29 @@ class AccountingService
         }
 
         return DB::transaction(function () use ($data, $preparedLines) {
-            $teamId = Auth::user()?->current_team_id;
+            $teamId = (int) ($data['team_id'] ?? Auth::user()?->current_team_id ?? 0);
+            $entryDate = $data['entry_date'] ?? now()->toDateString();
 
-            $prefix = 'JE-' . Carbon::now()->format('Ymd') . '-';
+            $closedYear = FiscalYear::where('team_id', $teamId)
+                ->whereDate('start_date', '<=', $entryDate)
+                ->whereDate('end_date', '>=', $entryDate)
+                ->where('is_closed', true)
+                ->first();
+
+            if ($closedYear) {
+                throw new \InvalidArgumentException("Fiscal year '{$closedYear->title}' is closed and locked against postings on {$entryDate}.");
+            }
+
+            $fiscalYearId = $data['fiscal_year_id'] ?? FiscalYear::where('team_id', $teamId)
+                ->whereDate('start_date', '<=', $entryDate)
+                ->whereDate('end_date', '>=', $entryDate)
+                ->value('id');
+
+            $dateTag = Carbon::parse($entryDate)->format('Ymd');
+            $prefix = 'JE-' . $dateTag . '-';
             $last = JournalEntry::where('team_id', $teamId)
                 ->where('entry_number', 'LIKE', $prefix . '%')
+                ->lockForUpdate()
                 ->latest('id')
                 ->first();
             $nextNum = $last ? str_pad((int) substr($last->entry_number, -4) + 1, 4, '0', STR_PAD_LEFT) : '0001';
@@ -134,14 +152,19 @@ class AccountingService
 
             $entry = JournalEntry::create([
                 'team_id' => $teamId,
-                'fiscal_year_id' => $data['fiscal_year_id'] ?? null,
+                'fiscal_year_id' => $fiscalYearId,
                 'entry_number' => $entryNumber,
-                'entry_date' => $data['entry_date'] ?? now()->toDateString(),
+                'entry_date' => $entryDate,
                 'reference_type' => $data['reference_type'] ?? null,
                 'reference_id' => $data['reference_id'] ?? null,
+                'posting_event' => $data['posting_event'] ?? null,
                 'narration' => $data['narration'],
                 'is_posted' => true,
-                'created_by' => Auth::id(),
+                'reversed_entry_id' => $data['reversed_entry_id'] ?? null,
+                'reversal_reason' => $data['reversal_reason'] ?? null,
+                'party_type' => $data['party_type'] ?? null,
+                'party_id' => $data['party_id'] ?? null,
+                'created_by' => $data['created_by'] ?? Auth::id(),
             ]);
 
             foreach ($preparedLines as $pl) {
@@ -157,6 +180,98 @@ class AccountingService
 
             return $entry->load(['lines.account']);
         });
+    }
+
+    /**
+     * Record a Journal Entry idempotently using (team_id, reference_type, reference_id, posting_event).
+     */
+    public function postIdempotent(
+        int $teamId,
+        string $referenceType,
+        int $referenceId,
+        string $postingEvent,
+        array $data,
+        array $lines
+    ): JournalEntry {
+        return DB::transaction(function () use ($teamId, $referenceType, $referenceId, $postingEvent, $data, $lines) {
+            $existing = JournalEntry::where('team_id', $teamId)
+                ->where('reference_type', $referenceType)
+                ->where('reference_id', $referenceId)
+                ->where('posting_event', $postingEvent)
+                ->lockForUpdate()
+                ->first();
+
+            if ($existing) {
+                return $existing->load(['lines.account']);
+            }
+
+            return $this->recordJournalEntry(array_merge($data, [
+                'team_id' => $teamId,
+                'reference_type' => $referenceType,
+                'reference_id' => $referenceId,
+                'posting_event' => $postingEvent,
+            ]), $lines);
+        });
+    }
+
+    /**
+     * Create a balanced contra-reversal entry for an existing posted journal entry.
+     */
+    public function reverseJournalEntry(int $teamId, JournalEntry $entry, string $reason, ?string $reversalDate = null): JournalEntry
+    {
+        if ((int) $entry->team_id !== $teamId) {
+            throw new \InvalidArgumentException('Journal entry does not belong to the active tenant.');
+        }
+
+        $alreadyReversed = JournalEntry::where('team_id', $teamId)
+            ->where('reversed_entry_id', $entry->id)
+            ->exists();
+
+        if ($alreadyReversed) {
+            throw new \InvalidArgumentException("Journal entry {$entry->entry_number} has already been reversed.");
+        }
+
+        $entry->loadMissing('lines');
+        $reversedLines = $entry->lines->map(fn (JournalEntryLine $line) => [
+            'chart_of_account_id' => $line->chart_of_account_id,
+            'debit' => (float) $line->credit,
+            'credit' => (float) $line->debit,
+            'memo' => 'Reversal: ' . ($line->memo ?: $entry->entry_number),
+        ])->toArray();
+
+        return $this->postIdempotent(
+            $teamId,
+            JournalEntry::class,
+            $entry->id,
+            'reversal',
+            [
+                'entry_date' => $reversalDate ?? now()->toDateString(),
+                'narration' => "REVERSAL of {$entry->entry_number}: {$reason}",
+                'reversed_entry_id' => $entry->id,
+                'reversal_reason' => $reason,
+                'party_type' => $entry->party_type,
+                'party_id' => $entry->party_id,
+            ],
+            $reversedLines
+        );
+    }
+
+    /**
+     * Close and lock a fiscal year against further journal postings.
+     */
+    public function closeFiscalYear(int $teamId, FiscalYear $fiscalYear, ?int $closedBy = null): FiscalYear
+    {
+        if ((int) $fiscalYear->team_id !== $teamId) {
+            throw new \InvalidArgumentException('Fiscal year does not belong to the active tenant.');
+        }
+
+        $fiscalYear->update([
+            'is_closed' => true,
+            'closed_at' => now(),
+            'closed_by' => $closedBy ?? Auth::id(),
+        ]);
+
+        return $fiscalYear->fresh();
     }
 
     /**

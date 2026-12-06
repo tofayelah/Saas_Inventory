@@ -38,6 +38,8 @@ return Application::configure(basePath: dirname(__DIR__))
             'super_admin',
             \App\Http\Middleware\EnsureSuperAdmin::class,
             \App\Http\Middleware\SetTenantContext::class,
+            \App\Http\Middleware\EnsureModuleEntitled::class,
+            \App\Http\Middleware\EnsureSharedProductReadEntitled::class,
             \Illuminate\Routing\Middleware\SubstituteBindings::class,
             \Illuminate\Routing\Middleware\ThrottleRequests::class,
             \Illuminate\Routing\Middleware\ThrottleRequestsWithRedis::class,
@@ -51,6 +53,8 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $middleware->alias([
             'super_admin' => \App\Http\Middleware\EnsureSuperAdmin::class,
+            'module' => \App\Http\Middleware\EnsureModuleEntitled::class,
+            'module.product_read' => \App\Http\Middleware\EnsureSharedProductReadEntitled::class,
             'role' => \Spatie\Permission\Middleware\RoleMiddleware::class,
             'permission' => \Spatie\Permission\Middleware\PermissionMiddleware::class,
             'role_or_permission' => \Spatie\Permission\Middleware\RoleOrPermissionMiddleware::class,
@@ -59,6 +63,24 @@ return Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {
+        $exceptions->render(function (\App\Exceptions\IdempotencyConflictException $e, $request) {
+            return response()->json([
+                'message' => $e->getMessage(),
+                'error' => $e->errorCode,
+                'operation_type' => $e->operationType,
+            ], 409);
+        });
+
+        $exceptions->render(function (\App\Exceptions\InvalidIdempotencyKeyException $e, $request) {
+            return response()->json([
+                'message' => $e->getMessage(),
+                'error' => $e->reason,
+                'errors' => [
+                    'idempotency_key' => [$e->getMessage()],
+                ],
+            ], 422);
+        });
+
         $exceptions->render(function (\Spatie\Permission\Exceptions\UnauthorizedException $e, $request) {
             if ($request->wantsJson() || $request->is('api/*')) {
                 return response()->json([

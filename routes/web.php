@@ -17,6 +17,7 @@ use App\Http\Controllers\PayrollController;
 use App\Http\Controllers\PdfDocumentController;
 use App\Http\Controllers\PhoneVerificationController;
 use App\Http\Controllers\PosController;
+use App\Http\Controllers\PosOperationsController;
 use App\Http\Controllers\ProductCategoryController;
 use App\Http\Controllers\ProductController;
 use App\Http\Controllers\ProductReturnController;
@@ -116,13 +117,14 @@ Route::middleware([
         Route::get('/warehouses/{warehouse}/inspect', [WarehouseController::class, 'inspect'])->name('warehouses.inspect');
     });
 
-    // 3. Products Catalog & Inventory Reading
-    // Read-only catalog access is permitted for stock/orders/reports; mutations require manage-products
-    Route::get('/products', [ProductController::class, 'index'])->name('products.index');
-    Route::get('/products/lookup-barcode', [ProductController::class, 'lookupBarcode'])->name('products.lookup-barcode');
-    Route::get('/products/{product}/inspect', [ProductController::class, 'inspectStock'])->name('products.inspect');
-    Route::get('/categories', [ProductCategoryController::class, 'index'])->name('categories.index');
-    Route::get('/brands', [BrandController::class, 'index'])->name('brands.index');
+    // 3. Products Catalog & Shared Read-Only Access
+    Route::middleware(['module.product_read'])->group(function () {
+        Route::get('/products', [ProductController::class, 'index'])->name('products.index');
+        Route::get('/products/lookup-barcode', [ProductController::class, 'lookupBarcode'])->name('products.lookup-barcode');
+        Route::get('/products/{product}/inspect', [ProductController::class, 'inspectStock'])->name('products.inspect');
+        Route::get('/categories', [ProductCategoryController::class, 'index'])->name('categories.index');
+        Route::get('/brands', [BrandController::class, 'index'])->name('brands.index');
+    });
 
     Route::middleware(['permission:manage-products'])->group(function () {
         Route::get('/products/create', [ProductController::class, 'create'])->name('products.create');
@@ -182,8 +184,8 @@ Route::middleware([
         Route::post('/vendor-dues/pay', [VendorDueController::class, 'pay'])->name('vendor-dues.pay');
     });
 
-    // 5. Orders, POS, Quotations, Challans, Dues, Returns, Warranties, Services, Projects (manage-orders)
-    Route::middleware(['permission:manage-orders'])->group(function () {
+    // 5a. Sales, POS, Quotations, Challans, Dues, Returns (POS module + manage-orders)
+    Route::middleware(['module:pos', 'permission:manage-orders'])->group(function () {
         // Sales Orders
         Route::get('/sales', [SalesOrderController::class, 'index'])->name('sales.index');
         Route::get('/sales/create', [SalesOrderController::class, 'create'])->name('sales.create');
@@ -194,11 +196,16 @@ Route::middleware([
         Route::post('/sales/{order}/cancel', [SalesOrderController::class, 'cancel'])->name('sales.cancel');
         Route::post('/sales/{order}/pay', [SalesOrderController::class, 'pay'])->name('sales.pay');
 
-        // Point of Sale (POS) Terminal
+        // Point of Sale (POS) Terminal & Operations
         Route::get('/pos', [PosController::class, 'index'])->name('pos.index');
         Route::post('/pos/store', [PosController::class, 'store'])->name('pos.store');
         Route::post('/pos/customer/store', [PosController::class, 'storeCustomer'])->name('pos.customer.store');
         Route::get('/pos/invoice/{order?}', [PosController::class, 'invoice'])->name('pos.invoice');
+        Route::get('/pos/operations', [PosOperationsController::class, 'index'])->name('pos.operations');
+        Route::post('/pos/shifts/open', [PosOperationsController::class, 'openShift'])->name('pos.shifts.open');
+        Route::post('/pos/shifts/{shift}/movement', [PosOperationsController::class, 'storeCashMovement'])->name('pos.shifts.movement');
+        Route::post('/pos/shifts/{shift}/close', [PosOperationsController::class, 'closeShift'])->name('pos.shifts.close');
+        Route::post('/pos/tax-rules', [PosOperationsController::class, 'storeTaxRule'])->name('pos.tax-rules.store');
 
         // Quotations & Estimates
         Route::get('/quotations', [QuotationController::class, 'index'])->name('quotations.index');
@@ -231,6 +238,9 @@ Route::middleware([
         Route::post('/returns/{return}/reject', [ProductReturnController::class, 'reject'])->name('returns.reject');
         Route::post('/returns/{return}/complete', [ProductReturnController::class, 'complete'])->name('returns.complete');
 
+    });
+
+    Route::middleware(['permission:manage-orders'])->group(function () {
         // Serials & Warranty Center
         Route::get('/warranties', [WarrantyController::class, 'index'])->name('warranties.index');
         Route::post('/warranties/{serial}/defective', [WarrantyController::class, 'markDefective'])->name('warranties.defective');
@@ -332,8 +342,8 @@ Route::middleware([
         Route::get('/accounting/reports/balance-sheet/pdf', [PdfDocumentController::class, 'balanceSheetPdf'])->name('pdf.balance-sheet');
     });
 
-    // 10. Operational Document PDFs (manage-orders, manage-stock, or view-reports)
-    Route::middleware(['permission:manage-orders|view-reports'])->group(function () {
+    // 10. Operational Document PDFs (POS module + preserved non-POS PDFs)
+    Route::middleware(['module:pos', 'permission:manage-orders|view-reports'])->group(function () {
         Route::get('/sales/{order}/invoice', [PdfDocumentController::class, 'salesInvoice'])->name('sales.invoice');
         Route::get('/sales/{order}/pos', [PdfDocumentController::class, 'posSlip'])->name('sales.pos');
         Route::get('/sales/{order}/receipt', [PdfDocumentController::class, 'moneyReceipt'])->name('sales.receipt');
@@ -341,6 +351,9 @@ Route::middleware([
         Route::get('/quotations/{quotation}/pdf', [PdfDocumentController::class, 'quotation'])->name('quotations.pdf');
         Route::get('/challans/{challan}/pdf', [PdfDocumentController::class, 'deliveryChallan'])->name('challans.pdf');
         Route::get('/returns/{return}/credit-note', [PdfDocumentController::class, 'creditNote'])->name('returns.credit-note');
+    });
+
+    Route::middleware(['permission:manage-orders|view-reports'])->group(function () {
         Route::get('/services/{ticket}/token', [PdfDocumentController::class, 'serviceToken'])->name('services.token');
         Route::get('/services/{ticket}/invoice', [PdfDocumentController::class, 'serviceInvoice'])->name('services.invoice');
         Route::get('/projects/{project}/pdf', [PdfDocumentController::class, 'projectBill'])->name('projects.pdf');
